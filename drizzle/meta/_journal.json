@@ -141,6 +141,27 @@
       "when": 1791443787038,
       "tag": "0019_order_tickets",
       "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "6",
+      "when": 1796108382591,
+      "tag": "0020_webhook_payload_v2",
+      "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "6",
+      "when": 1796108387298,
+      "tag": "0021_sync_state_folder",
+      "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "6",
+      "when": 1796117742959,
+      "tag": "0022_connect_return_secret",
+      "breakpoints": true
     }
   ]
 }

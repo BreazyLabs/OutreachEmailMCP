@@ -109,6 +109,7 @@ function rowToJob(r: Record<string, unknown>): SendJob {
     lockedAt: r.locked_at,
     lockedBy: r.locked_by,
     providerMessageId: r.provider_message_id,
+    providerThreadId: r.provider_thread_id,
     lastError: r.last_error,
     createdAt: r.created_at,
     sentAt: r.sent_at,
@@ -123,32 +124,61 @@ function rowToJob(r: Record<string, unknown>): SendJob {
 }
 
 /**
+ * The stored forms a Message-ID may take. Ids are written as `<local@host>`
+ * exactly as the caller (or nodemailer) stamped them; callers look them up
+ * with or without brackets and in other cases. Matching the few likely
+ * spellings with `IN (...)` keeps the lookup on the `send_jobs_message_id`
+ * index instead of scanning the mailbox's jobs.
+ */
+export function messageIdVariants(messageId: string): string[] {
+  const norm = normalizeMessageId(messageId);
+  if (!norm) return [];
+  const asGiven = /<([^>]+)>/.exec(messageId.trim())?.[1]?.trim() ?? messageId.trim();
+  return [...new Set([`<${asGiven}>`, `<${norm}>`, asGiven, norm])];
+}
+
+/** The lookup behind findRecentJobByMessageId, for `count` id spellings.
+ *  Pinned to the Message-ID index: left to itself the planner may pick
+ *  (account_id, created_at), which walks a busy mailbox's whole week. */
+export function jobsByMessageIdSql(count: number): string {
+  return `SELECT * FROM send_jobs INDEXED BY send_jobs_message_id
+       WHERE message_id IN (${Array.from({ length: count }, () => '?').join(', ')}) AND account_id = ? AND created_at > ?
+       ORDER BY created_at DESC`;
+}
+
+/**
  * A prior send job for this mailbox carrying the same Message-ID, within the
  * window — the basis for idempotent submission. Matching is on the normalised
  * id (brackets and case ignored), the same key reply/bounce correlation uses.
  * Any status counts: a retried submission must not send again even while the
- * first attempt is still queued.
+ * first attempt is still queued. `withinMs` null = no window.
  */
 export function findRecentJobByMessageId(
   accountId: string,
   messageId: string,
-  withinMs = 7 * 24 * 3600_000,
+  withinMs: number | null = 7 * 24 * 3600_000,
 ): SendJob | null {
   const norm = normalizeMessageId(messageId);
   if (!norm) return null;
+  const variants = messageIdVariants(messageId);
   // Raw rows (snake_case) so rowToJob maps them the same way claimJobs does.
   const rows = sqlite
-    .prepare('SELECT * FROM send_jobs WHERE account_id = ? AND created_at > ? ORDER BY created_at DESC')
-    .all(accountId, Date.now() - withinMs) as Record<string, unknown>[];
+    .prepare(jobsByMessageIdSql(variants.length))
+    .all(...variants, accountId, withinMs === null ? 0 : Date.now() - withinMs) as Record<string, unknown>[];
   const hit = rows.find((r) => normalizeMessageId(r.message_id as string | null) === norm);
   return hit ? rowToJob(hit) : null;
 }
 
-export function markSent(jobId: string, providerMessageId: string | null): void {
+export function markSent(
+  jobId: string,
+  providerMessageId: string | null,
+  providerThreadId: string | null = null,
+): void {
   db.update(schema.sendJobs)
     .set({
       status: 'sent',
       providerMessageId,
+      providerThreadId,
       sentAt: Date.now(),
       lockedAt: null,
       lockedBy: null,

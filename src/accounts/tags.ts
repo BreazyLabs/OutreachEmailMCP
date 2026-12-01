@@ -38,6 +38,12 @@ export function normalizeTags(raw: Iterable<string>): string[] {
   return [...seen.values()].sort((a, b) => a.localeCompare(b)).slice(0, MAX_TAGS_PER_ACCOUNT);
 }
 
+/** The tags that start with `prefix`, compared case-insensitively. */
+export function tagsWithPrefix(tags: Iterable<string>, prefix: string): string[] {
+  const p = prefix.toLowerCase();
+  return [...tags].filter((t) => t.toLowerCase().startsWith(p));
+}
+
 /** "a, b; c" → ["a", "b", "c"]. */
 export function splitTagInput(input: string): string[] {
   return input.split(/[,;\n]/).map(normalizeTag).filter(Boolean);

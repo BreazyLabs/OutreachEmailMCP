@@ -5,8 +5,45 @@ import { messageDetailOf } from './message-detail.js';
 import { providerFor } from '../providers/index.js';
 import { loadAccount, requireScope } from './plugin.js';
 import { filterSummaries, isWarmupMessage } from '../warmup/identity.js';
-import type { ListMessagesOptions, ListMessagesResult } from '../providers/types.js';
+import type { ListMessagesOptions, ListMessagesResult, MessageMeta } from '../providers/types.js';
 import type { Account } from '../db/schema.js';
+
+/** Whether a parsed message is warmup traffic (registry, header or tag). */
+function parsedIsWarmup(parsed: Awaited<ReturnType<typeof simpleParser>>): boolean {
+  return isWarmupMessage({
+    messageId: parsed.messageId ?? null,
+    header: (name) => {
+      const v = parsed.headers.get(name.toLowerCase());
+      return typeof v === 'string' ? v : v ? String((v as { text?: string }).text ?? v) : null;
+    },
+    subject: parsed.subject ?? null,
+    text: parsed.text ?? null,
+  }).warmup;
+}
+
+/**
+ * The structured detail of one message: the raw source parsed, plus its
+ * thread and folder from the provider. A failing metadata call costs only
+ * those two fields, never the message. `knownThreadId` skips nothing but
+ * fills the thread when the caller already has it (a search result).
+ */
+export async function loadMessageDetail(
+  account: Pick<Account, 'id' | 'provider'>,
+  messageId: string,
+  knownThreadId: string | null = null,
+): Promise<Record<string, unknown>> {
+  const provider = providerFor(account.provider);
+  const [raw, meta] = await Promise.all([
+    provider.getMessageRaw(account.id, messageId),
+    provider.getMessageMeta(account.id, messageId).catch((): MessageMeta | null => null),
+  ]);
+  const parsed = await simpleParser(raw);
+  const merged: MessageMeta = {
+    threadId: meta?.threadId ?? knownThreadId,
+    folder: meta?.folder ?? null,
+  };
+  return messageDetailOf(messageId, parsed, parsedIsWarmup(parsed), merged);
+}
 
 const listQuery = z.object({
   folder: z.string().optional(),
@@ -68,6 +105,23 @@ export function registerReadRoutes(app: FastifyInstance) {
     },
   );
 
+  // Find any message of the mailbox by its RFC822 Message-ID (every folder,
+  // sent mail included) and return its structured detail. Static segment, so
+  // it wins over /messages/:messageId.
+  app.get<{ Params: { accountId: string }; Querystring: { messageId?: string } }>(
+    '/accounts/:accountId/messages/by-rfc-id',
+    async (req, reply) => {
+      if (!requireScope(req, reply, 'read')) return;
+      const account = loadAccount(req.params.accountId, req);
+      if (!account) return reply.code(404).send({ error: 'Unknown account' });
+      const rfcId = req.query.messageId?.trim();
+      if (!rfcId) return reply.code(400).send({ error: 'messageId query parameter is required' });
+      const ref = await providerFor(account.provider).findMessageByRfcId(account.id, rfcId);
+      if (!ref) return reply.code(404).send({ error: 'No message with that Message-ID' });
+      return loadMessageDetail(account, ref.id, ref.threadId);
+    },
+  );
+
   app.get<{
     Params: { accountId: string; messageId: string };
     Querystring: { format?: string };
@@ -75,24 +129,14 @@ export function registerReadRoutes(app: FastifyInstance) {
       if (!requireScope(req, reply, 'read')) return;
     const account = loadAccount(req.params.accountId, req);
     if (!account) return reply.code(404).send({ error: 'Unknown account' });
-    const raw = await providerFor(account.provider).getMessageRaw(
-      account.id,
-      req.params.messageId,
-    );
     if (req.query.format === 'raw') {
+      const raw = await providerFor(account.provider).getMessageRaw(
+        account.id,
+        req.params.messageId,
+      );
       return reply.type('message/rfc822').send(raw);
     }
-    const parsed = await simpleParser(raw);
-    const warmup = isWarmupMessage({
-      messageId: parsed.messageId ?? null,
-      header: (name) => {
-        const v = parsed.headers.get(name.toLowerCase());
-        return typeof v === 'string' ? v : v ? String((v as { text?: string }).text ?? v) : null;
-      },
-      subject: parsed.subject ?? null,
-      text: parsed.text ?? null,
-    }).warmup;
-    return messageDetailOf(req.params.messageId, parsed, warmup);
+    return loadMessageDetail(account, req.params.messageId);
   });
 
   app.get<{ Params: { accountId: string; messageId: string; attachmentId: string } }>(

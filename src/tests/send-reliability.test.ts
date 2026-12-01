@@ -53,7 +53,7 @@ describe('the worker does not resend a re-dispatched job that already went out',
     const { processJob } = await import('../queue/worker.js');
     const { sqlite } = await import('../db/index.js');
 
-    const sendRaw = vi.fn(async () => 'should-not-be-called');
+    const sendRaw = vi.fn(async () => ({ id: 'should-not-be-called', threadId: null }));
     const findSentMessageId = vi.fn(async () => 'gm-existing');
     vi.spyOn(await import('../providers/index.js'), 'providerFor').mockReturnValue({ sendRaw, findSentMessageId, maxRawSize: 25 * 1024 * 1024 } as never);
 
@@ -75,7 +75,7 @@ describe('the worker does not resend a re-dispatched job that already went out',
     await seedAccount('rl-fresh');
     const { enqueueSend, claimJobs } = await import('../queue/sendQueue.js');
     const { processJob } = await import('../queue/worker.js');
-    const sendRaw = vi.fn(async () => 'gm-new');
+    const sendRaw = vi.fn(async () => ({ id: 'gm-new', threadId: null }));
     const findSentMessageId = vi.fn(async () => null);
     vi.spyOn(await import('../providers/index.js'), 'providerFor').mockReturnValue({ sendRaw, findSentMessageId, maxRawSize: 25 * 1024 * 1024 } as never);
     enqueueSend({ accountId: 'rl-fresh', source: 'api', raw: Buffer.from('Message-ID: <cs-fresh@thread.breazyleads.com>\r\nSubject: s\r\n\r\nb'), envelope: { from: 'g@rel.test', to: ['x@to.test'] }, subject: 's' });

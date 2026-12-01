@@ -10,10 +10,14 @@ import { enqueueSend } from '../queue/sendQueue.js';
 import { buildMime } from '../api/messages-send.js';
 import { publicJob } from '../api/send-log.js';
 import {
+  checkConnectLinkOptions,
+  CLAIM_PREFIX_PATTERN,
+  CONNECT_REF_PATTERN,
   createConnectHubLink,
   createConnectLink,
   revokeConnectLinks,
 } from '../auth/connect-links.js';
+import { MAX_TAG_LENGTH, MAX_TAGS_PER_ACCOUNT, normalizeTags } from '../accounts/tags.js';
 import { buildAccountsCsv, SEQUENCER_FORMATS } from '../export/accounts-csv.js';
 import { hasScope, type ApiScope } from '../api/plugin.js';
 import { listMessagesFiltered } from '../api/messages-read.js';
@@ -278,26 +282,36 @@ export function buildMcpServer(auth: McpAuth): McpServer {
   if (can('accounts')) {
     server.tool(
       'create_connect_link',
-      'Create a signed OAuth link that lets someone connect Gmail or Microsoft mailboxes to this workspace without logging in. The link is REUSABLE: hand it over once and open it again for every further mailbox — it is not consumed. Omit provider for a link that offers both providers, lists what is already connected, and never expires (revoke it with revoke_connect_links).',
+      'Create a signed OAuth link that lets someone connect Gmail or Microsoft mailboxes to this workspace without logging in. The link is REUSABLE: hand it over once and open it again for every further mailbox — it is not consumed. Omit provider for a link that offers both providers, lists what is already connected, and never expires (revoke it with revoke_connect_links). Optional: tags every connected mailbox gets; returnUrl (needs provider, an origin in CONNECT_RETURN_ORIGINS and a connect-return secret) to send the browser back with a signed result; ref echoed in that result; claimPrefix to keep a mailbox in one tag partition.',
       {
         provider: z.enum(['google', 'microsoft']).optional(),
         expiresInHours: z.number().int().min(0).max(8760).optional(),
+        tags: z.array(z.string().max(MAX_TAG_LENGTH)).max(MAX_TAGS_PER_ACCOUNT).optional(),
+        returnUrl: z.string().url().max(512).optional(),
+        ref: z.string().regex(CONNECT_REF_PATTERN).optional(),
+        claimPrefix: z.string().regex(CLAIM_PREFIX_PATTERN).optional(),
       },
-      async ({ provider, expiresInHours }) => {
+      async ({ provider, expiresInHours, tags, returnUrl, ref, claimPrefix }) => {
+        const opts = { tags: normalizeTags(tags ?? []), returnUrl, ref, claimPrefix };
         if (provider) {
           const enabled = provider === 'google' ? config.googleEnabled : config.microsoftEnabled;
           if (!enabled) throw new Error(`${provider} OAuth is not configured on this instance`);
+        }
+        const invalid = checkConnectLinkOptions(auth.orgId, provider ?? null, opts);
+        if (invalid) throw new Error(invalid.error);
+        if (provider) {
           return text({
             url: createConnectLink(
               provider,
               auth.orgId,
               expiresInHours ?? config.CONNECT_LINK_TTL_HOURS,
+              opts,
             ),
             reusable: true,
           });
         }
         return text({
-          url: createConnectHubLink(auth.orgId, expiresInHours ?? 0),
+          url: createConnectHubLink(auth.orgId, expiresInHours ?? 0, opts),
           reusable: true,
         });
       },

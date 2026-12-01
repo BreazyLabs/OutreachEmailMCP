@@ -5,6 +5,7 @@
  */
 
 import { and, eq, inArray } from 'drizzle-orm';
+import { DISABLED_BY_API } from '../accounts/status.js';
 import { nanoid } from 'nanoid';
 import { db, schema } from '../db/index.js';
 import { encryptSecret, decryptSecret } from '../crypto/secrets.js';
@@ -671,7 +672,9 @@ const OUR_SIDE_SIGNALS = ['invalid_client', 'unauthorized_client', 'AADSTS7000',
 
 export function isVendorSideBreakage(a: { status: string; lastError: string | null }): boolean {
   if (a.status !== 'auth_error' && a.status !== 'disabled') return false;
-  if (a.status === 'disabled' || !a.lastError) return true;
+  // Paused on purpose through the API: nothing broke on the vendor's side.
+  if (a.status === 'disabled') return a.lastError !== DISABLED_BY_API;
+  if (!a.lastError) return true;
   const err = a.lastError;
   return !OUR_SIDE_SIGNALS.some((s) => err.includes(s));
 }

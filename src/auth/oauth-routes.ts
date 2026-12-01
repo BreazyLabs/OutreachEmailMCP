@@ -20,9 +20,16 @@ import {
   verifyConnectToken,
   createOauthState,
   verifyOauthState,
+  applyConnectLinkTags,
+  claimConflict,
+  CONNECT_STATE_TTL_MS,
   type LinkScope,
+  type SignedLink,
   type TokenFailure,
+  unverifiedReturnUrl,
 } from './connect-links.js';
+import { connectReturnFallback, connectReturnRedirect } from './connect-return.js';
+import { parseTags } from '../accounts/tags.js';
 import { describeOutcome, isOutcomeCode, type OutcomeCode } from './connect-outcomes.js';
 import { assertCanAddAccount, countAccounts, getOrg, planLimits, QuotaError } from '../tenancy/orgs.js';
 import { logActivity } from '../observability/activity.js';
@@ -47,6 +54,53 @@ const TOKEN_FAILURE_OUTCOME: Record<TokenFailure, OutcomeCode> = {
   wrong_provider: 'wrong_provider',
 };
 
+// Links minted with a returnUrl never show this server's pages: every outcome,
+// good or bad, goes back to the caller as a signed result. Null when that is
+// not possible (origin no longer allowed, no secret), so the caller falls back
+// to the plain outcome page.
+function resultRedirect(
+  link: SignedLink | null | undefined,
+  outcome: OutcomeCode,
+  ctx: { provider: ProviderName | null; accountId?: string | null; email?: string | null; detail?: string | null },
+): string | null {
+  if (!link?.returnUrl) return null;
+  return connectReturnRedirect(link.orgId, link.returnUrl, {
+    ref: link.ref,
+    outcome,
+    provider: ctx.provider,
+    accountId: ctx.accountId ?? null,
+    email: ctx.email ?? null,
+    detail: ctx.detail ?? null,
+  });
+}
+
+// The way back for a flow whose link carries a returnUrl, even when no signed
+// result can be made: the link's own (verified) returnUrl, else the one an
+// unverifiable token names. Null only for flows that never had a returnUrl.
+function backToCaller(
+  link: SignedLink | null | undefined,
+  rawToken: string | null | undefined,
+  outcome: OutcomeCode,
+  ctx: { provider: ProviderName | null; accountId?: string | null; email?: string | null; detail?: string | null },
+): string | null {
+  const signed = resultRedirect(link, outcome, ctx);
+  if (signed) return signed;
+  const url = link?.returnUrl ?? unverifiedReturnUrl(rawToken);
+  return url ? connectReturnFallback(url, outcome) : null;
+}
+
+function scopeProvider(scope: LinkScope): ProviderName | null {
+  return scope === 'any' ? null : scope;
+}
+
+// A link's tags partition the org: its page lists only the mailboxes that
+// carry every one of them, never the whole org (one org can hold many
+// embedding product's customers).
+function carriesAll(tagsJson: string | null, tags: string[]): boolean {
+  const have = new Set(parseTags(tagsJson).map((t) => t.toLowerCase()));
+  return tags.every((t) => have.has(t.toLowerCase()));
+}
+
 // The connect page is the durable, shareable surface: one URL, opened once per
 // mailbox, that always shows where the workspace stands and what to do next.
 function renderConnectPage(
@@ -56,6 +110,8 @@ function renderConnectPage(
     token: string | null;
     // A provider-scoped link only offers that provider; 'any' offers all.
     scope?: LinkScope;
+    // The link's tags: when set, only mailboxes carrying all of them are shown.
+    tags?: string[];
     outcomeCode?: OutcomeCode | null;
     outcomeContext?: { email?: string | null; detail?: string | null; provider?: string | null };
   },
@@ -79,6 +135,7 @@ function renderConnectPage(
   }
 
   const org = getOrg(opts.orgId);
+  const tags = opts.tags ?? [];
   const accounts = org
     ? db
         .select()
@@ -86,9 +143,13 @@ function renderConnectPage(
         .where(eq(schema.accounts.orgId, org.id))
         .orderBy(desc(schema.accounts.createdAt))
         .all()
+        .filter((a) => tags.length === 0 || carriesAll(a.tagsJson, tags))
     : [];
   const limits = org ? planLimits(org) : null;
   const used = org ? countAccounts(org.id) : 0;
+  // A tagged link sees its own mailboxes only, so it must not learn the org
+  // total either: show its own count and no maximum.
+  const partitioned = tags.length > 0;
   const scope = opts.scope ?? 'any';
   const providers = (['google', 'microsoft'] as ProviderName[])
     .filter((p) => providerEnabled(p) && (scope === 'any' || scope === p))
@@ -106,8 +167,8 @@ function renderConnectPage(
     accounts,
     usage: limits
       ? {
-          used,
-          max: Number.isFinite(limits.maxAccounts) ? limits.maxAccounts : null,
+          used: partitioned ? accounts.length : used,
+          max: !partitioned && Number.isFinite(limits.maxAccounts) ? limits.maxAccounts : null,
           full: used >= limits.maxAccounts,
         }
       : null,
@@ -143,6 +204,16 @@ export function registerOauthRoutes(app: FastifyInstance) {
         });
       }
       const verified = verifyConnectToken(token);
+      // A return-URL link belongs to an embedding product's own pages; it is
+      // never rendered here (someone pasted the raw link).
+      const signed = verified.ok ? verified : verified.link;
+      const foreign = signed?.returnUrl ? signed : null;
+      if (foreign || (!verified.ok && unverifiedReturnUrl(token))) {
+        const code = verified.ok ? 'wrong_provider' : TOKEN_FAILURE_OUTCOME[verified.reason];
+        const to = backToCaller(foreign, token, code, { provider: foreign ? scopeProvider(foreign.scope) : null });
+        if (to) return reply.redirect(to);
+        return renderConnectPage(reply, { orgId: null, token: null, outcomeCode: code });
+      }
       if (!verified.ok) {
         return renderConnectPage(reply, {
           orgId: null,
@@ -162,6 +233,7 @@ export function registerOauthRoutes(app: FastifyInstance) {
         orgId: verified.orgId,
         token,
         scope: verified.scope,
+        tags: verified.tags,
         outcomeCode: status && isOutcomeCode(status) ? status : null,
         // Query values are shown back to the reader — bound their length.
         outcomeContext: { email: email?.slice(0, 200), detail: detail?.slice(0, 300) },
@@ -180,6 +252,8 @@ export function registerOauthRoutes(app: FastifyInstance) {
       const rawToken = req.query.token;
       const verified = rawToken ? verifyConnectToken(rawToken, provider) : null;
       if (verified && !verified.ok) {
+        const to = backToCaller(verified.link, rawToken, TOKEN_FAILURE_OUTCOME[verified.reason], { provider });
+        if (to) return reply.redirect(to);
         return renderConnectPage(reply, {
           orgId: null,
           token: null,
@@ -196,6 +270,8 @@ export function registerOauthRoutes(app: FastifyInstance) {
       const returnToken = verified?.ok ? verified.token : null;
       const bail = (code: OutcomeCode, ctx?: { detail?: string }) => {
         logConnectFailure(orgId, code, ctx?.detail ?? code);
+        const to = verified?.ok ? backToCaller(verified, null, code, { provider, detail: ctx?.detail }) : null;
+        if (to) return reply.redirect(to);
         if (returnToken) {
           return reply.redirect(connectResultUrl(returnToken, code, { detail: ctx?.detail }));
         }
@@ -237,17 +313,42 @@ export function registerOauthRoutes(app: FastifyInstance) {
 
     const { code, state, error, error_description } = req.query;
     const verifiedState = state ? verifyOauthState(provider, state) : null;
+    // A state that is genuine but expired (consent screen left open too long)
+    // only tells us where to send the browser back; the flow itself fails.
+    const staleState = !verifiedState && state ? verifyOauthState(provider, state, { allowExpired: true }) : null;
+    const startedFrom = verifiedState?.returnToken ?? staleState?.returnToken ?? null;
+    // The link the flow started from. It was checked at /start; a link that
+    // expired while the (signed, 30-minute) consent screen was open still
+    // counts, a revoked one does not.
+    const linkCheck = startedFrom
+      ? verifyConnectToken(startedFrom, provider, { graceMs: CONNECT_STATE_TTL_MS })
+      : null;
+    const link = linkCheck ? (linkCheck.ok ? linkCheck : linkCheck.link ?? null) : null;
 
     // Where the result is shown: back on the connect page for any link flow,
     // the admin dashboard for a connect started from the logged-in UI.
     const finish = (
       outcomeCode: OutcomeCode,
-      ctx: { email?: string | null; detail?: string | null } = {},
+      ctx: {
+        email?: string | null;
+        detail?: string | null;
+        accountId?: string | null;
+        // The detail is for the log only (an exception text), never for the
+        // embedding product's user.
+        internal?: boolean;
+      } = {},
     ) => {
       const outcome = describeOutcome(outcomeCode, { ...ctx, provider });
       if (outcome.tone === 'error') {
         logConnectFailure(verifiedState?.orgId, outcomeCode, ctx.detail ?? outcome.detail);
       }
+      const to = backToCaller(link, startedFrom, outcomeCode, {
+        provider,
+        accountId: ctx.accountId,
+        email: ctx.email,
+        detail: ctx.internal ? null : ctx.detail,
+      });
+      if (to) return reply.redirect(to);
       // Where the flow started wins over who happens to be logged in, so an
       // admin testing their own connect link sees what the recipient sees.
       if (verifiedState?.returnToken) {
@@ -281,6 +382,13 @@ export function registerOauthRoutes(app: FastifyInstance) {
     }
     if (!code || !verifiedState) return finish('state');
     const orgId = verifiedState.orgId;
+    // A link with options (return URL, claim prefix) is a partition of a
+    // shared org: connecting through it after it stopped being valid would
+    // leave an untagged mailbox behind, so refuse before the code is used.
+    // Plain tagged links keep the old behaviour (connect, tags not applied).
+    if (linkCheck && !linkCheck.ok && link && (link.returnUrl || link.claimPrefix)) {
+      return finish(TOKEN_FAILURE_OUTCOME[linkCheck.reason]);
+    }
 
     try {
       const tokens = await exchangeCode(provider, code);
@@ -310,6 +418,12 @@ export function registerOauthRoutes(app: FastifyInstance) {
         .get();
 
       if (existing && existing.orgId !== orgId) {
+        return finish('other_workspace', { email: profile.email });
+      }
+      // Exclusive partition (claimPrefix): a mailbox already claimed by a
+      // different tag with that prefix stays where it is. Checked before
+      // anything is written.
+      if (existing && link && claimConflict(parseTags(existing.tagsJson), link)) {
         return finish('other_workspace', { email: profile.email });
       }
       // Without a long-lived token the account would break within the hour.
@@ -358,6 +472,8 @@ export function registerOauthRoutes(app: FastifyInstance) {
           .run();
       }
       saveTokens(accountId, tokens);
+      // Tags carried by the connect link (an embedding product's partition).
+      applyConnectLinkTags(accountId, verifiedState.returnToken, { graceMs: CONNECT_STATE_TTL_MS });
 
       // Anchor the inbound-poll cursor at "now" (best-effort; poller re-anchors on demand)
       try {
@@ -389,10 +505,10 @@ export function registerOauthRoutes(app: FastifyInstance) {
         accountId,
         detail: `${provider} account ${existing ? 're-authorized' : 'connected'}`,
       });
-      return finish(existing ? 'reconnected' : 'connected', { email: profile.email });
+      return finish(existing ? 'reconnected' : 'connected', { email: profile.email, accountId });
     } catch (err) {
       logger.error({ provider, err: String(err) }, 'oauth callback failed');
-      return finish('provider_error', { detail: String(err) });
+      return finish('provider_error', { detail: String(err), internal: true });
     }
   });
 }

@@ -5,16 +5,24 @@ import { nanoid } from 'nanoid';
 import { db, schema } from '../db/index.js';
 import { encryptSecret, decryptSecret } from '../crypto/secrets.js';
 import { randomBase62 } from '../crypto/credentials.js';
-import { isPrivateWebhookTarget, WEBHOOK_EVENTS } from '../inbound/webhooks.js';
+import { isPrivateWebhookTarget, V2_ONLY_EVENTS, WEBHOOK_EVENTS } from '../inbound/webhooks.js';
 import { config } from '../config.js';
 import { loadAccount, orgOf, requireScope } from './plugin.js';
 import type { Webhook } from '../db/schema.js';
 
-const createSchema = z.object({
-  url: z.string().url().startsWith('http'),
-  accountId: z.string().optional(),
-  events: z.array(z.enum(WEBHOOK_EVENTS)).min(1).default(['message.received']),
-});
+const createSchema = z
+  .object({
+    url: z.string().url().startsWith('http'),
+    accountId: z.string().optional(),
+    events: z.array(z.enum(WEBHOOK_EVENTS)).min(1).default(['message.received']),
+    /** 1 (default): original payload, `sha256=` signature. 2: full bodies,
+     *  threading, structured addresses, `t=,v1=` signature. */
+    version: z.union([z.literal(1), z.literal(2)]).default(1),
+  })
+  .refine(
+    (v) => v.version === 2 || !v.events.some((e) => (V2_ONLY_EVENTS as readonly string[]).includes(e)),
+    { message: `${V2_ONLY_EVENTS.join(', ')} needs a version 2 webhook`, path: ['events'] },
+  );
 
 function publicWebhook(w: Webhook, includeSecret = false) {
   return {
@@ -23,6 +31,7 @@ function publicWebhook(w: Webhook, includeSecret = false) {
     accountId: w.accountId,
     events: JSON.parse(w.events) as string[],
     active: Boolean(w.active),
+    version: w.payloadVersion,
     createdAt: w.createdAt,
     ...(includeSecret ? { secret: decryptSecret(w.secretEnc) } : {}),
   };
@@ -63,6 +72,7 @@ export function registerWebhookRoutes(app: FastifyInstance) {
         secretEnc: encryptSecret(secret),
         events: JSON.stringify(body.events),
         active: 1,
+        payloadVersion: body.version,
         createdAt: Date.now(),
       })
       .returning()

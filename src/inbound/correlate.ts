@@ -13,7 +13,7 @@
 
 import { and, eq, isNull } from 'drizzle-orm';
 import { db, schema } from '../db/index.js';
-import { dispatchEvent } from './webhooks.js';
+import { dispatchEvent, sendOutcomeV2, type SendOutcomePayload } from './webhooks.js';
 import { logActivity } from '../observability/activity.js';
 import { logger } from '../logger.js';
 import { normalizeMessageId, type BounceInfo } from './classify.js';
@@ -63,26 +63,24 @@ export function recordBounce(account: Account, job: SendJob, bounce: BounceInfo)
     .run();
   if (updated.changes === 0) return false;
 
-  dispatchEvent(
-    {
-      event: 'message.bounced',
-      account: { id: account.id, email: account.email, provider: account.provider },
-      send: {
-        jobId: job.id,
-        messageId: job.messageId,
-        providerMessageId: job.providerMessageId,
-        subject: job.subject,
-        to: recipientsOf(job),
-        bounce: {
-          type: bounce.type,
-          code: bounce.code,
-          recipient: bounce.recipient,
-          diagnostic: bounce.diagnostic,
-        },
+  const payload: SendOutcomePayload = {
+    event: 'message.bounced',
+    account: { id: account.id, email: account.email, provider: account.provider },
+    send: {
+      jobId: job.id,
+      messageId: job.messageId,
+      providerMessageId: job.providerMessageId,
+      subject: job.subject,
+      to: recipientsOf(job),
+      bounce: {
+        type: bounce.type,
+        code: bounce.code,
+        recipient: bounce.recipient,
+        diagnostic: bounce.diagnostic,
       },
     },
-    account.orgId,
-  );
+  };
+  dispatchEvent(payload, account.orgId, sendOutcomeV2(account, payload, job));
   logActivity({
     category: 'delivery',
     action: 'bounce',
@@ -114,21 +112,19 @@ export function recordReply(
     .run();
   if (updated.changes === 0) return false;
 
-  dispatchEvent(
-    {
-      event: 'message.replied',
-      account: { id: account.id, email: account.email, provider: account.provider },
-      send: {
-        jobId: job.id,
-        messageId: job.messageId,
-        providerMessageId: job.providerMessageId,
-        subject: job.subject,
-        to: recipientsOf(job),
-        reply,
-      },
+  const payload: SendOutcomePayload = {
+    event: 'message.replied',
+    account: { id: account.id, email: account.email, provider: account.provider },
+    send: {
+      jobId: job.id,
+      messageId: job.messageId,
+      providerMessageId: job.providerMessageId,
+      subject: job.subject,
+      to: recipientsOf(job),
+      reply,
     },
-    account.orgId,
-  );
+  };
+  dispatchEvent(payload, account.orgId, sendOutcomeV2(account, payload, job));
   logger.info({ account: account.email, jobId: job.id }, 'send replied to');
   return true;
 }

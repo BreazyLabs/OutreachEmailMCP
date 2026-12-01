@@ -10,7 +10,8 @@ import { config } from '../config.js';
 import { logger } from '../logger.js';
 import { backoffMs } from '../queue/sendQueue.js';
 import { logActivity } from '../observability/activity.js';
-import type { WebhookDelivery } from '../db/schema.js';
+import { parseTags } from '../accounts/tags.js';
+import type { Account, WebhookDelivery } from '../db/schema.js';
 
 const MAX_DELIVERY_ATTEMPTS = 6;
 const deliveryEvents = new EventEmitter();
@@ -69,7 +70,80 @@ export interface WarmupPayload {
   warmup: Record<string, unknown>;
 }
 
-export type WebhookPayload = MessageReceivedPayload | SendOutcomePayload | WarmupPayload;
+/** Account block of a v2 payload: tags let a consumer partition mailboxes
+ *  (Breazy tags each with `bz:<workspace>`). */
+export interface AccountV2 {
+  id: string;
+  email: string;
+  provider: string;
+  tags: string[];
+}
+
+/** One message in full, as v2 `message.received` / `message.outbound` carry it. */
+export interface MessageV2 {
+  id: string;
+  threadId: string | null;
+  folder: string | null;
+  direction: 'in' | 'out';
+  messageId: string | null;
+  inReplyTo: string | null;
+  references: string[];
+  from: { address: string; name: string | null } | null;
+  to: { address: string; name: string | null }[];
+  cc: { address: string; name: string | null }[];
+  replyTo: { address: string; name: string | null }[];
+  subject: string | null;
+  date: string | null;
+  receivedAt: string;
+  text: string | null;
+  html: string | null;
+  /** text or html was cut at its cap; fetch the message for the rest. */
+  truncated: boolean;
+  snippet: string | null;
+  headers: Record<string, string>;
+  attachments: { index: number; filename: string; contentType: string; size: number }[];
+  /** How the proxy read it: a reply or bounce correlated to one of its sends. */
+  classified: {
+    kind: 'reply' | 'bounce' | 'normal';
+    correlatedJobId: string | null;
+    bouncedMessageId: string | null;
+  } | null;
+}
+
+export interface MessageReceivedPayloadV2 {
+  event: 'message.received';
+  account: AccountV2;
+  message: MessageV2;
+}
+
+/** Mail sent from the mailbox itself (Gmail / Outlook UI, another client),
+ *  seen in its Sent folder; never one of this proxy's own send jobs. v2 only. */
+export interface MessageOutboundPayload {
+  event: 'message.outbound';
+  account: AccountV2;
+  message: MessageV2;
+}
+
+export interface SendOutcomePayloadV2 {
+  event: SendOutcomePayload['event'];
+  account: AccountV2;
+  send: SendOutcomePayload['send'] & {
+    threadId: string | null;
+    bounce?: NonNullable<SendOutcomePayload['send']['bounce']> & { originalMessageId: string | null };
+  };
+}
+
+/** The body of a v2 delivery before the per-delivery `id` / `createdAt`. */
+export type WebhookBodyV2 = MessageReceivedPayloadV2 | MessageOutboundPayload | SendOutcomePayloadV2;
+
+export type WebhookPayload =
+  | MessageReceivedPayload
+  | SendOutcomePayload
+  | WarmupPayload
+  | MessageOutboundPayload;
+
+/** Events only a v2 webhook can subscribe to. */
+export const V2_ONLY_EVENTS = ['message.outbound'] as const;
 
 /** Every event a webhook can subscribe to. */
 export const WEBHOOK_EVENTS = [
@@ -78,6 +152,7 @@ export const WEBHOOK_EVENTS = [
   'message.failed',
   'message.bounced',
   'message.replied',
+  'message.outbound',
   'warmup.enabled',
   'warmup.disabled',
   'warmup.paused',
@@ -125,33 +200,139 @@ export async function isPrivateWebhookTarget(url: string): Promise<boolean> {
   }
 }
 
-// Fan an event out to every matching webhook (scoped to the account's org)
-// as a persisted delivery row.
-export function dispatchEvent(payload: WebhookPayload, orgId: string): number {
-  const hooks = db
+function subscribedHooks(orgId: string, accountId: string, event: string, version?: 1 | 2) {
+  return db
     .select()
     .from(schema.webhooks)
     .where(eq(schema.webhooks.active, 1))
     .all()
     .filter((w) => w.orgId === orgId)
-    .filter((w) => (w.accountId === null || w.accountId === payload.account.id))
-    .filter((w) => (JSON.parse(w.events) as string[]).includes(payload.event));
+    .filter((w) => w.accountId === null || w.accountId === accountId)
+    .filter((w) => (JSON.parse(w.events) as string[]).includes(event))
+    .filter((w) => version === undefined || w.payloadVersion === version);
+}
+
+/** Whether any active webhook of the org would receive this event for this
+ *  account (optionally: at this payload version). Lets callers skip work
+ *  that only feeds a webhook — the Sent-folder poll, the v2 thread lookup. */
+export function hasSubscriber(orgId: string, accountId: string, event: string, version?: 1 | 2): boolean {
+  return subscribedHooks(orgId, accountId, event, version).length > 0;
+}
+
+/** The serialised body one delivery carries. v2 bodies get the delivery id
+ *  (stable across retries) and the creation time; events with no dedicated
+ *  v2 shape (warmup) are the v1 shape plus those two and the account tags. */
+export function deliveryBody(
+  version: number,
+  deliveryId: string,
+  createdAt: number,
+  payload: WebhookPayload,
+  v2: WebhookBodyV2 | undefined,
+  tags: string[],
+): string {
+  if (version !== 2) return JSON.stringify(payload);
+  const { event, ...rest } = v2 ?? { ...payload, account: { ...payload.account, tags } };
+  return JSON.stringify({ id: deliveryId, event, createdAt: new Date(createdAt).toISOString(), ...rest });
+}
+
+// Fan an event out to every matching webhook (scoped to the account's org)
+// as a persisted delivery row. `v2` is the richer body v2 webhooks receive;
+// v1 webhooks keep the original `payload` (and never get v2-only events).
+export function dispatchEvent(payload: WebhookPayload, orgId: string, v2?: WebhookBodyV2): number {
+  const hooks = subscribedHooks(orgId, payload.account.id, payload.event).filter(
+    (w) => w.payloadVersion === 2 || !(V2_ONLY_EVENTS as readonly string[]).includes(payload.event),
+  );
+  if (hooks.length === 0) return 0;
+  const tags = hooks.some((w) => w.payloadVersion === 2) ? accountTags(payload.account.id) : [];
   const now = Date.now();
   for (const hook of hooks) {
+    const id = nanoid();
     db.insert(schema.webhookDeliveries)
       .values({
-        id: nanoid(),
+        id,
         webhookId: hook.id,
         event: payload.event,
-        payloadJson: JSON.stringify(payload),
+        payloadJson: deliveryBody(hook.payloadVersion, id, now, payload, v2, tags),
         status: 'pending',
         nextAttemptAt: now,
         createdAt: now,
       })
       .run();
   }
-  if (hooks.length > 0) deliveryEvents.emit('enqueued');
+  deliveryEvents.emit('enqueued');
   return hooks.length;
+}
+
+function accountTags(accountId: string): string[] {
+  const row = db
+    .select({ tagsJson: schema.accounts.tagsJson })
+    .from(schema.accounts)
+    .where(eq(schema.accounts.id, accountId))
+    .get();
+  return parseTags(row?.tagsJson);
+}
+
+/** The v2 account block for a payload. */
+export function accountV2(account: Pick<Account, 'id' | 'email' | 'provider' | 'tagsJson'>): AccountV2 {
+  return { id: account.id, email: account.email, provider: account.provider, tags: parseTags(account.tagsJson) };
+}
+
+/** The v2 body of a send outcome: the v1 `send` block plus the provider
+ *  thread, the account tags and (bounces) the Message-ID that bounced. */
+export function sendOutcomeV2(
+  account: Pick<Account, 'id' | 'email' | 'provider' | 'tagsJson'>,
+  payload: SendOutcomePayload,
+  job: { providerThreadId: string | null; messageId: string | null },
+): SendOutcomePayloadV2 {
+  const { bounce, ...send } = payload.send;
+  return {
+    event: payload.event,
+    account: accountV2(account),
+    send: {
+      ...send,
+      threadId: job.providerThreadId,
+      ...(bounce ? { bounce: { ...bounce, originalMessageId: job.messageId } } : {}),
+    },
+  };
+}
+
+/**
+ * v2 signature header value: `t=<unix seconds>,v1=<hex HMAC-SHA256(secret,
+ * "<t>.<raw body>")>`. The timestamp is inside the signed string, so a
+ * receiver that rejects stale `t` values is safe against replays.
+ */
+export function signatureV2(secret: string, body: string, t = Math.floor(Date.now() / 1000)): string {
+  const mac = crypto.createHmac('sha256', secret).update(`${t}.${body}`).digest('hex');
+  return `t=${t},v1=${mac}`;
+}
+
+/** Reference verifier for v2 signatures (what a receiver should do). */
+export function verifySignatureV2(
+  header: string | null | undefined,
+  secret: string,
+  body: string,
+  toleranceSeconds = 300,
+  nowSeconds = Math.floor(Date.now() / 1000),
+): boolean {
+  if (!header) return false;
+  const parts = new Map(
+    header.split(',').map((p) => {
+      const i = p.indexOf('=');
+      return [p.slice(0, i).trim(), p.slice(i + 1).trim()] as [string, string];
+    }),
+  );
+  const t = Number(parts.get('t'));
+  const given = parts.get('v1');
+  if (!Number.isInteger(t) || !given || Math.abs(nowSeconds - t) > toleranceSeconds) return false;
+  const expected = crypto.createHmac('sha256', secret).update(`${t}.${body}`).digest('hex');
+  const a = Buffer.from(given);
+  const b = Buffer.from(expected);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+/** v1 signature header value: `sha256=<hex HMAC-SHA256(secret, raw body)>`. */
+export function signatureV1(secret: string, body: string): string {
+  return `sha256=${crypto.createHmac('sha256', secret).update(body).digest('hex')}`;
 }
 
 function claimDeliveries(limit = 10): WebhookDelivery[] {
@@ -185,7 +366,7 @@ function claimDeliveries(limit = 10): WebhookDelivery[] {
   );
 }
 
-async function deliverOne(delivery: WebhookDelivery): Promise<void> {
+export async function deliverOne(delivery: WebhookDelivery): Promise<void> {
   const hook = db
     .select()
     .from(schema.webhooks)
@@ -226,10 +407,9 @@ async function deliverOne(delivery: WebhookDelivery): Promise<void> {
     return;
   }
   const body = delivery.payloadJson;
-  const signature = crypto
-    .createHmac('sha256', decryptSecret(hook.secretEnc))
-    .update(body)
-    .digest('hex');
+  // Signed per attempt: the v2 timestamp must be fresh on every retry.
+  const secret = decryptSecret(hook.secretEnc);
+  const signature = hook.payloadVersion === 2 ? signatureV2(secret, body) : signatureV1(secret, body);
   try {
     const res = await fetch(hook.url, {
       method: 'POST',
@@ -238,7 +418,7 @@ async function deliverOne(delivery: WebhookDelivery): Promise<void> {
         'User-Agent': 'OutreachEmailMCP-Webhooks/1.0',
         'X-OutreachEmailMCP-Event': delivery.event,
         'X-OutreachEmailMCP-Delivery': delivery.id,
-        'X-OutreachEmailMCP-Signature': `sha256=${signature}`,
+        'X-OutreachEmailMCP-Signature': signature,
       },
       body,
       signal: AbortSignal.timeout(10_000),

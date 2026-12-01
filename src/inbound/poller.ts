@@ -4,7 +4,11 @@ import { db, schema } from '../db/index.js';
 import { providerFor } from '../providers/index.js';
 import { config } from '../config.js';
 import { logger } from '../logger.js';
-import { dispatchEvent } from './webhooks.js';
+import { accountV2, dispatchEvent, hasSubscriber, type MessageV2 } from './webhooks.js';
+import { messageV2 } from './payload-v2.js';
+import { findRecentJobByMessageId } from '../queue/sendQueue.js';
+import { isWarmupMessage } from '../warmup/identity.js';
+import type { ParsedMail } from 'mailparser';
 import { classifyInbound } from './classify.js';
 import { findSendJobByMessageId, recordBounce, recordReply } from './correlate.js';
 import { indexMessage, isIndexed, resetMailboxIndex } from '../imap/index-store.js';
@@ -15,6 +19,33 @@ import { onWarmupBounce } from '../warmup/ledger.js';
 import type { Account } from '../db/schema.js';
 
 async function pollAccount(account: Account): Promise<void> {
+  await pollInbox(account);
+  await pollSentFolder(account);
+}
+
+/** Thread id for a v2 payload; a failed lookup costs only that field. */
+async function threadIdOf(account: Account, messageId: string): Promise<string | null> {
+  try {
+    return (await providerFor(account.provider).getMessageMeta(account.id, messageId)).threadId;
+  } catch (err) {
+    logger.debug({ account: account.email, messageId, err: String(err) }, 'thread lookup failed');
+    return null;
+  }
+}
+
+function parsedIsWarmup(parsed: ParsedMail): boolean {
+  return isWarmupMessage({
+    messageId: parsed.messageId ?? null,
+    header: (name) => {
+      const v = parsed.headers.get(name.toLowerCase());
+      return typeof v === 'string' ? v : v ? String((v as { text?: string }).text ?? v) : null;
+    },
+    subject: parsed.subject ?? null,
+    text: parsed.text ?? null,
+  }).warmup;
+}
+
+async function pollInbox(account: Account): Promise<void> {
   const provider = providerFor(account.provider);
   const state = db
     .select()
@@ -65,8 +96,14 @@ async function pollAccount(account: Account): Promise<void> {
       // what we sent. Both still fire message.received as well — consumers
       // that only care about the mailbox should not have to know about this.
       const classified = classifyInbound(parsed, raw.toString());
+      let classifiedV2: MessageV2['classified'] = { kind: 'normal', correlatedJobId: null, bouncedMessageId: null };
       if (classified.kind === 'bounce') {
         const job = findSendJobByMessageId(account.id, classified.originalMessageId);
+        classifiedV2 = {
+          kind: 'bounce',
+          correlatedJobId: job?.id ?? null,
+          bouncedMessageId: classified.originalMessageId,
+        };
         if (job && job.source === 'warmup') {
           onWarmupBounce(job, classified.recipient, classified.diagnostic);
           indexMessage(account.id, messageId, raw, parsed, 'INBOX', null, true);
@@ -80,6 +117,11 @@ async function pollAccount(account: Account): Promise<void> {
           );
       } else if (classified.kind === 'reply' && !verdict.humanOnWarmupThread) {
         const job = findSendJobByMessageId(account.id, classified.inReplyTo);
+        classifiedV2 = {
+          kind: 'reply',
+          correlatedJobId: job && job.source !== 'warmup' ? job.id : null,
+          bouncedMessageId: null,
+        };
         if (job && job.source !== 'warmup')
           recordReply(account, job, {
             messageId,
@@ -88,6 +130,22 @@ async function pollAccount(account: Account): Promise<void> {
           });
       }
 
+      // v2 receivers get the whole message; the thread id costs one more
+      // provider call, so it is only looked up when someone will read it.
+      const v2 = hasSubscriber(account.orgId, account.id, 'message.received', 2)
+        ? {
+            event: 'message.received' as const,
+            account: accountV2(account),
+            message: messageV2({
+              providerId: messageId,
+              parsed,
+              direction: 'in',
+              folder: 'inbox',
+              threadId: await threadIdOf(account, messageId),
+              classified: classifiedV2,
+            }),
+          }
+        : undefined;
       const count = dispatchEvent(
         {
           event: 'message.received',
@@ -105,6 +163,7 @@ async function pollAccount(account: Account): Promise<void> {
           },
         },
         account.orgId,
+        v2,
       );
       logger.info(
         { account: account.email, messageId, webhooks: count },
@@ -122,6 +181,67 @@ async function pollAccount(account: Account): Promise<void> {
     .set({ cursor: nextCursor, lastPolledAt: Date.now(), lastError: null })
     .where(eq(schema.syncState.accountId, account.id))
     .run();
+}
+
+/**
+ * Mail sent from the mailbox itself (the Gmail / Outlook UI, a phone) is
+ * invisible to a consumer that only sees our send jobs. When the workspace
+ * has a `message.outbound` webhook, follow the Sent folder with its own
+ * cursor and report every message that is not one of our send jobs (warmup
+ * included). A failure here is logged and retried next tick; it never stops
+ * the inbox poll.
+ */
+async function pollSentFolder(account: Account): Promise<void> {
+  if (!hasSubscriber(account.orgId, account.id, 'message.outbound', 2)) return;
+  const provider = providerFor(account.provider);
+  try {
+    const state = db
+      .select()
+      .from(schema.syncState)
+      .where(eq(schema.syncState.accountId, account.id))
+      .get();
+    if (!state) return; // the inbox poll creates the row first
+    if (!state.sentCursor) {
+      const sentCursor = await provider.initCursor(account.id, 'Sent');
+      db.update(schema.syncState)
+        .set({ sentCursor })
+        .where(eq(schema.syncState.accountId, account.id))
+        .run();
+      return; // anchors at "now": mail sent before the webhook existed is not replayed
+    }
+    const { newMessageIds, nextCursor } = await provider.pollChanges(account.id, state.sentCursor, 'Sent');
+    for (const messageId of newMessageIds.slice(0, 50)) {
+      try {
+        const raw = await provider.getMessageRaw(account.id, messageId);
+        const parsed = await simpleParser(raw);
+        if (isOwnSend(account.id, parsed) || parsedIsWarmup(parsed)) continue;
+        const message = messageV2({
+          providerId: messageId,
+          parsed,
+          direction: 'out',
+          folder: 'sent',
+          threadId: await threadIdOf(account, messageId),
+          classified: null,
+        });
+        const payload = { event: 'message.outbound' as const, account: accountV2(account), message };
+        const count = dispatchEvent(payload, account.orgId, payload);
+        logger.info({ account: account.email, messageId, webhooks: count }, 'mailbox-sent message');
+      } catch (err) {
+        logger.warn({ account: account.email, messageId, err: String(err) }, 'failed to process sent message');
+      }
+    }
+    db.update(schema.syncState)
+      .set({ sentCursor: nextCursor })
+      .where(eq(schema.syncState.accountId, account.id))
+      .run();
+  } catch (err) {
+    logger.warn({ account: account.email, err: String(err) }, 'sent-folder poll failed');
+  }
+}
+
+/** Our own send (API, SMTP or warmup) seen again in the Sent folder. */
+export function isOwnSend(accountId: string, parsed: Pick<ParsedMail, 'messageId'>): boolean {
+  return !!parsed.messageId && !!findRecentJobByMessageId(accountId, parsed.messageId, null);
 }
 
 // On-demand refresh for IMAP SELECT/NOOP so mailbox state is fresher than the

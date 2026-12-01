@@ -120,7 +120,7 @@ vi.mock('../providers/index.js', () => ({
       return [];
     },
     async sendRaw() {
-      return null;
+      return { id: null, threadId: null };
     },
   }),
 }));

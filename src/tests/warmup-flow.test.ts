@@ -35,7 +35,7 @@ vi.mock('../providers/index.js', () => {
   const provider = {
     maxRawSize: 25 * 1024 * 1024,
     supportsWrite: () => true,
-    sendRaw: async () => 'prov-sent',
+    sendRaw: async () => ({ id: 'prov-sent', threadId: null }),
     listFolders: async () => [],
     listMessages: async () => ({ messages: [], nextPageToken: null }),
     getMessageRaw: async (_a: string, id: string) => {

@@ -1,0 +1,1 @@
+ALTER TABLE `orgs` ADD `connect_return_secret_enc` text;

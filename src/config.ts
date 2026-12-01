@@ -91,6 +91,11 @@ const envSchema = z.object({
   // Default lifetime of provider-specific connect links, in hours (0 = never
   // expires; the dashboard's hub link is non-expiring and revocable instead).
   CONNECT_LINK_TTL_HOURS: z.coerce.number().int().min(0).default(168),
+  // Origins a connect link may send the browser back to after the consent
+  // flow (`returnUrl`), comma-separated, e.g. `https://api.example.com`. Empty
+  // = no link may carry a return URL. Keeps the signed result from being an
+  // open redirect even for a caller holding an API key.
+  CONNECT_RETURN_ORIGINS: z.string().optional(),
 
   // Daily health check: hour of the day (UTC) to run it, who to mail the
   // report to (comma-separated; defaults to each workspace's owners), and
@@ -212,6 +217,29 @@ if (!parsed.success) {
 
 const env = parsed.data;
 
+// "https://a.example, http://localhost:4000/" → normalized origins. An entry
+// that is not an http(s) origin is a configuration error, not something to
+// skip silently: a typo would otherwise switch return links off unnoticed.
+function parseOrigins(raw: string | undefined): string[] {
+  if (!raw) return [];
+  const out: string[] = [];
+  for (const entry of raw.split(',').map((s) => s.trim()).filter(Boolean)) {
+    let url: URL;
+    try {
+      url = new URL(entry);
+    } catch {
+      console.error(`Invalid configuration:\n  CONNECT_RETURN_ORIGINS: "${entry}" is not a URL`);
+      process.exit(1);
+    }
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') {
+      console.error(`Invalid configuration:\n  CONNECT_RETURN_ORIGINS: "${entry}" must be http(s)`);
+      process.exit(1);
+    }
+    if (!out.includes(url.origin)) out.push(url.origin);
+  }
+  return out;
+}
+
 export const config = {
   ...env,
   masterKey: Buffer.from(env.MASTER_KEY, 'base64'),
@@ -232,6 +260,7 @@ export const config = {
     '',
   ),
   microsoftEnabled: Boolean(env.MICROSOFT_CLIENT_ID && env.MICROSOFT_CLIENT_SECRET),
+  connectReturnOrigins: parseOrigins(env.CONNECT_RETURN_ORIGINS),
   stripeEnabled: Boolean(
     env.SAAS_MODE && env.STRIPE_SECRET_KEY && env.STRIPE_WEBHOOK_SECRET && env.STRIPE_PRICE_PRO,
   ),

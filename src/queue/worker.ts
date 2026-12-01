@@ -8,6 +8,8 @@ import { logger } from '../logger.js';
 import { logActivity } from '../observability/activity.js';
 import type { SendJob } from '../db/schema.js';
 import { emitSendOutcome } from './outcome-events.js';
+import { extractHeader } from '../utils/mime-headers.js';
+import type { Account } from '../db/schema.js';
 import { onWarmupJobSent, onWarmupJobFailed } from '../warmup/ledger.js';
 import {
   claimJobs,
@@ -21,6 +23,20 @@ import {
 } from './sendQueue.js';
 
 const workerId = `worker-${nanoid(8)}`;
+
+/**
+ * Gmail files a reply into the sender's conversation only when the send names
+ * the thread; the MIME headers are not enough. Look the parent up by its
+ * Message-ID (any folder) and hand its threadId to the send. Graph threads on
+ * the headers alone, and warmup keeps its own conversation handling.
+ */
+export async function gmailThreadFor(account: Account, job: SendJob, raw: Buffer): Promise<string | null> {
+  if (account.provider !== 'google' || job.source === 'warmup') return null;
+  const inReplyTo = extractHeader(raw, 'In-Reply-To');
+  if (!inReplyTo) return null;
+  const parent = await providerFor(account.provider).findMessageByRfcId(account.id, inReplyTo);
+  return parent?.threadId ?? null;
+}
 let running = false;
 let stopped = false;
 
@@ -64,8 +80,9 @@ export async function processJob(job: SendJob): Promise<void> {
         return;
       }
     }
-    const providerMessageId = await providerFor(account.provider).sendRaw(job.accountId, raw);
-    markSent(job.id, providerMessageId);
+    const threadId = await gmailThreadFor(account, job, raw);
+    const sent = await providerFor(account.provider).sendRaw(job.accountId, raw, threadId ? { threadId } : undefined);
+    markSent(job.id, sent.id, sent.threadId ?? threadId);
     if (job.source === 'warmup') onWarmupJobSent(job);
     else emitSendOutcome(account, job.id);
     logger.info(

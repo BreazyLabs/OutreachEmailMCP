@@ -1,10 +1,12 @@
 import { getAccessToken } from '../auth/tokens.js';
 import { upstreamSignal } from './http.js';
 import { throwForResponse, PermanentError, RetryableError } from './errors.js';
+import { parseMailbox } from '../utils/addresses.js';
 import type {
   Provider,
   Folder,
   MessageSummary,
+  MessageFolder,
   ListMessagesOptions,
   ListMessagesResult,
   PollResult,
@@ -59,6 +61,7 @@ async function gmailFetch(
 
 interface GmailMessageMeta {
   id: string;
+  threadId?: string;
   snippet?: string;
   labelIds?: string[];
   payload?: { headers?: { name: string; value: string }[] };
@@ -83,7 +86,41 @@ function toSummary(msg: GmailMessageMeta): MessageSummary {
     // format=metadata does not expose MIME parts; detail view reports attachments
     hasAttachments: false,
     messageId: header(msg, 'Message-ID'),
+    threadId: msg.threadId ?? null,
+    inReplyTo: header(msg, 'In-Reply-To'),
+    fromAddress: parseMailbox(header(msg, 'From')),
   };
+}
+
+/** The folder a message's system labels put it in, most specific first. */
+export function gmailFolderOf(labelIds: string[] | undefined): MessageFolder | null {
+  const labels = labelIds ?? [];
+  if (labels.length === 0) return null;
+  if (labels.includes('TRASH')) return 'trash';
+  if (labels.includes('SPAM')) return 'spam';
+  if (labels.includes('DRAFT')) return 'drafts';
+  if (labels.includes('INBOX')) return 'inbox';
+  if (labels.includes('SENT')) return 'sent';
+  return 'archive';
+}
+
+/** RFC822 Message-ID without brackets, for Gmail's `rfc822msgid:` search. */
+function bareMessageId(messageId: string): string {
+  return messageId.trim().replace(/^<|>$/g, '').trim();
+}
+
+/** A multipart/related upload body: JSON metadata (threadId) + the raw MIME. */
+function multipartUpload(metadata: Record<string, unknown>, raw: Buffer): { body: Buffer; contentType: string } {
+  const boundary = `oem_${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}`;
+  const body = Buffer.concat([
+    Buffer.from(
+      `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(metadata)}\r\n` +
+        `--${boundary}\r\nContent-Type: message/rfc822\r\n\r\n`,
+    ),
+    raw,
+    Buffer.from(`\r\n--${boundary}--`),
+  ]);
+  return { body, contentType: `multipart/related; boundary=${boundary}` };
 }
 
 const CATEGORY_LABELS: Record<string, 'promotions' | 'social' | 'updates' | 'forums'> = {
@@ -238,14 +275,61 @@ export const googleProvider: Provider = {
     return null;
   },
 
-  async sendRaw(accountId, raw) {
-    const res = await gmailFetch(accountId, `${UPLOAD_API}/messages/send?uploadType=media`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'message/rfc822' },
-      body: new Uint8Array(raw),
+  async sendRaw(accountId, raw, opts) {
+    // Headers alone do not put a reply into a Gmail conversation for the
+    // sender: the thread id has to be named on the send. Multipart upload
+    // carries it next to the raw message and keeps the 25 MB media limit.
+    let res: Response;
+    if (opts?.threadId) {
+      const upload = multipartUpload({ threadId: opts.threadId }, raw);
+      res = await gmailFetch(accountId, `${UPLOAD_API}/messages/send?uploadType=multipart`, {
+        method: 'POST',
+        headers: { 'Content-Type': upload.contentType },
+        body: new Uint8Array(upload.body),
+      });
+    } else {
+      res = await gmailFetch(accountId, `${UPLOAD_API}/messages/send?uploadType=media`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'message/rfc822' },
+        body: new Uint8Array(raw),
+      });
+    }
+    const body = (await res.json()) as { id?: string; threadId?: string };
+    return { id: body.id ?? null, threadId: body.threadId ?? null };
+  },
+
+  async findMessageByRfcId(accountId, rfcMessageId) {
+    const bare = bareMessageId(rfcMessageId);
+    if (!bare) return null;
+    const params = new URLSearchParams({
+      q: `rfc822msgid:${bare}`,
+      maxResults: '1',
+      includeSpamTrash: 'true',
     });
-    const body = (await res.json()) as { id?: string };
-    return body.id ?? null;
+    const res = await gmailFetch(accountId, `${API}/messages?${params}`);
+    const body = (await res.json()) as { messages?: { id: string; threadId?: string }[] };
+    const hit = body.messages?.[0];
+    return hit ? { id: hit.id, threadId: hit.threadId ?? null } : null;
+  },
+
+  async getMessageMeta(accountId, messageId) {
+    const res = await gmailFetch(accountId, `${API}/messages/${messageId}?format=minimal`);
+    const body = (await res.json()) as { threadId?: string; labelIds?: string[] };
+    return { threadId: body.threadId ?? null, folder: gmailFolderOf(body.labelIds) };
+  },
+
+  async listThreadMessageIds(accountId, threadId, limit) {
+    const res = await gmailFetch(
+      accountId,
+      `${API}/threads/${encodeURIComponent(threadId)}?format=minimal`,
+    );
+    const body = (await res.json()) as { messages?: { id: string; internalDate?: string }[] };
+    // threads.get lists oldest first already; sorting makes that explicit.
+    return (body.messages ?? [])
+      .slice()
+      .sort((a, b) => Number(a.internalDate ?? 0) - Number(b.internalDate ?? 0))
+      .slice(0, limit)
+      .map((m) => m.id);
   },
 
   async listFolders(accountId): Promise<Folder[]> {
@@ -276,7 +360,7 @@ export const googleProvider: Provider = {
         ids.slice(i, i + CONCURRENCY).map(async (id) => {
           const r = await gmailFetch(
             accountId,
-            `${API}/messages/${id}?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Subject&metadataHeaders=Date&metadataHeaders=Message-ID`,
+            `${API}/messages/${id}?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Subject&metadataHeaders=Date&metadataHeaders=Message-ID&metadataHeaders=In-Reply-To`,
           );
           return (await r.json()) as GmailMessageMeta;
         }),
@@ -296,6 +380,7 @@ export const googleProvider: Provider = {
     return Buffer.from(body.raw, 'base64url');
   },
 
+  // Gmail's historyId is mailbox-wide, so one anchor serves every folder.
   async initCursor(accountId): Promise<string> {
     const res = await gmailFetch(accountId, `${API}/profile`);
     const body = (await res.json()) as { historyId?: string };
@@ -303,7 +388,7 @@ export const googleProvider: Provider = {
     return body.historyId;
   },
 
-  async pollChanges(accountId, cursor): Promise<PollResult> {
+  async pollChanges(accountId, cursor, folder = 'INBOX'): Promise<PollResult> {
     const ids = new Set<string>();
     let nextCursor = cursor;
     let pageToken: string | undefined;
@@ -312,7 +397,7 @@ export const googleProvider: Provider = {
         const params = new URLSearchParams({
           startHistoryId: cursor,
           historyTypes: 'messageAdded',
-          labelId: 'INBOX',
+          labelId: FOLDER_LABELS[folder],
         });
         if (pageToken) params.set('pageToken', pageToken);
         const res = await gmailFetch(accountId, `${API}/history?${params}`);
@@ -333,7 +418,7 @@ export const googleProvider: Provider = {
       // A 404 means the cursor expired (Gmail keeps ~a week of history):
       // re-anchor at "now" and skip the gap.
       if (err instanceof PermanentError && err.message.includes('404')) {
-        return { newMessageIds: [], nextCursor: await this.initCursor(accountId) };
+        return { newMessageIds: [], nextCursor: await this.initCursor(accountId, folder) };
       }
       throw err;
     }

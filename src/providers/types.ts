@@ -16,7 +16,40 @@ export interface MessageSummary {
   /** RFC822 Message-ID header, when the listing exposes it (used to filter
    *  warmup traffic out of listings). */
   messageId: string | null;
+  /** Provider conversation id (Gmail threadId, Graph conversationId). */
+  threadId?: string | null;
+  /** In-Reply-To header; Gmail only (Graph listings do not expose it). */
+  inReplyTo?: string | null;
+  fromAddress?: { address: string; name: string | null } | null;
 }
+
+/** Where a message sits, in provider-neutral words. */
+export type MessageFolder = 'inbox' | 'sent' | 'spam' | 'trash' | 'drafts' | 'archive' | 'other';
+
+export interface MessageMeta {
+  threadId: string | null;
+  folder: MessageFolder | null;
+}
+
+/** A message found by its RFC822 Message-ID. */
+export interface MessageRef {
+  id: string;
+  threadId: string | null;
+}
+
+export interface SendRawOptions {
+  /** Gmail: file the send into this thread (Graph threads on headers alone). */
+  threadId?: string | null;
+}
+
+export interface SendRawResult {
+  /** The provider's message id, when it reports one (Graph does not). */
+  id: string | null;
+  threadId: string | null;
+}
+
+/** Folders the poller follows: the inbox always, Sent for `message.outbound`. */
+export type PollFolder = 'INBOX' | 'Sent';
 
 /** Where a message sits inside the recipient's mailbox beyond the folder:
  *  Gmail's inbox categories, Outlook's Focused/Other split, importance. */
@@ -59,16 +92,25 @@ export interface ProviderProfile {
 export interface Provider {
   /** Largest raw MIME message the provider's send path accepts, in bytes. */
   readonly maxRawSize: number;
-  /** Send a raw MIME message; returns the provider's message id if it reports one. */
-  sendRaw(accountId: string, raw: Buffer): Promise<string | null>;
+  /** Send a raw MIME message; returns the provider's message and thread ids
+   *  when it reports them. */
+  sendRaw(accountId: string, raw: Buffer, opts?: SendRawOptions): Promise<SendRawResult>;
   listFolders(accountId: string): Promise<Folder[]>;
   listMessages(accountId: string, opts: ListMessagesOptions): Promise<ListMessagesResult>;
   /** Fetch the full raw RFC822 source of a message. */
   getMessageRaw(accountId: string, messageId: string): Promise<Buffer>;
-  /** Anchor a cursor at "now" for incremental polling. */
-  initCursor(accountId: string): Promise<string>;
-  /** Return inbox messages that arrived since the cursor, plus the advanced cursor. */
-  pollChanges(accountId: string, cursor: string): Promise<PollResult>;
+  /** Anchor a cursor at "now" for incremental polling of a folder (default INBOX). */
+  initCursor(accountId: string, folder?: PollFolder): Promise<string>;
+  /** Return messages added to the folder (default INBOX) since the cursor,
+   *  plus the advanced cursor. */
+  pollChanges(accountId: string, cursor: string, folder?: PollFolder): Promise<PollResult>;
+  /** Any message of this mailbox (every folder, spam and trash included)
+   *  carrying the given RFC822 Message-ID, or null. */
+  findMessageByRfcId(accountId: string, rfcMessageId: string): Promise<MessageRef | null>;
+  /** Conversation id and folder of one message. */
+  getMessageMeta(accountId: string, messageId: string): Promise<MessageMeta>;
+  /** Message ids of a conversation, oldest first, at most `limit`. */
+  listThreadMessageIds(accountId: string, threadId: string, limit: number): Promise<string[]>;
   /** Whether the granted OAuth scopes permit upstream writes (move/flags). */
   supportsWrite(grantedScopes: string): boolean;
   /** The mailbox owner's name as the provider has it (send-as name on Gmail,

@@ -1,0 +1,1 @@
+ALTER TABLE `sync_state` ADD `sent_cursor` text;

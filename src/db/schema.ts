@@ -12,6 +12,10 @@ export const orgs = sqliteTable('orgs', {
   // Bumped to invalidate every connect link ever issued for this workspace.
   // Connect links are stateless, so this counter is the only revocation lever.
   connectLinkVersion: integer('connect_link_version').notNull().default(0),
+  // Secret (encryptSecret) that signs the result a connect link with a
+  // `returnUrl` hands back to the embedding product. Created and rotated with
+  // POST /api/v1/connect-links/return-secret; null = return links refused.
+  connectReturnSecretEnc: text('connect_return_secret_enc'),
   // --- Warmup, workspace level ---
   // Partial WarmupSettings JSON applied to every mailbox in the org unless the
   // mailbox overrides a field. Null = instance defaults.
@@ -153,6 +157,9 @@ export const sendJobs = sqliteTable(
     lockedAt: integer('locked_at'),
     lockedBy: text('locked_by'),
     providerMessageId: text('provider_message_id'),
+    // The provider's conversation id once known (Gmail threadId), so a caller
+    // can file its own copy of the send into the same thread.
+    providerThreadId: text('provider_thread_id'),
     lastError: text('last_error'),
     createdAt: integer('created_at').notNull(),
     sentAt: integer('sent_at'),
@@ -190,6 +197,9 @@ export const webhooks = sqliteTable('webhooks', {
   secretEnc: text('secret_enc').notNull(),
   events: text('events').notNull().default('["message.received"]'),
   active: integer('active').notNull().default(1),
+  // 1 = the original payload and `sha256=` signature; 2 = full message bodies,
+  // threading and structured addresses, signed `t=<unix>,v1=<hmac>`.
+  payloadVersion: integer('payload_version').notNull().default(1),
   createdAt: integer('created_at').notNull(),
 });
 
@@ -221,6 +231,9 @@ export const syncState = sqliteTable('sync_state', {
     .primaryKey()
     .references(() => accounts.id, { onDelete: 'cascade' }),
   cursor: text('cursor'),
+  // Separate cursor for the Sent folder: only polled for workspaces with a
+  // `message.outbound` webhook (mail sent from the Gmail / Outlook UI).
+  sentCursor: text('sent_cursor'),
   lastPolledAt: integer('last_polled_at'),
   lastError: text('last_error'),
   imapBackfilled: integer('imap_backfilled').notNull().default(0),

@@ -3,7 +3,7 @@ import { eq } from 'drizzle-orm';
 import { ZodError } from 'zod';
 import { db, schema } from '../db/index.js';
 import { hashApiKey } from '../crypto/credentials.js';
-import { AuthError, PermanentError, RetryableError } from '../providers/errors.js';
+import { AuthError, MessageGoneError, PermanentError, RetryableError } from '../providers/errors.js';
 import { QuotaError } from '../tenancy/orgs.js';
 
 export async function apiKeyAuth(req: FastifyRequest, reply: FastifyReply): Promise<void> {
@@ -84,6 +84,9 @@ export function registerApiErrorHandler(app: FastifyInstance) {
     }
     if (err instanceof RetryableError) {
       return reply.code(502).send({ error: 'Upstream provider error', detail: err.message });
+    }
+    if (err instanceof MessageGoneError) {
+      return reply.code(404).send({ error: 'Unknown message', detail: err.message });
     }
     if (err instanceof PermanentError) {
       return reply.code(400).send({ error: 'Provider rejected the request', detail: err.message });

@@ -5,6 +5,7 @@ import type {
   Provider,
   Folder,
   MessageSummary,
+  MessageFolder,
   ListMessagesOptions,
   ListMessagesResult,
   PollResult,
@@ -75,6 +76,7 @@ interface GraphMessage {
   isRead?: boolean;
   hasAttachments?: boolean;
   internetMessageId?: string;
+  conversationId?: string;
   '@removed'?: unknown;
 }
 
@@ -95,11 +97,30 @@ function toSummary(m: GraphMessage): MessageSummary {
     unread: m.isRead === false,
     hasAttachments: m.hasAttachments ?? false,
     messageId: m.internetMessageId ?? null,
+    threadId: m.conversationId ?? null,
+    // Graph lists no In-Reply-To; the message detail has it.
+    inReplyTo: null,
+    fromAddress: m.from?.emailAddress?.address
+      ? { address: m.from.emailAddress.address, name: m.from.emailAddress.name?.trim() || null }
+      : null,
   };
 }
 
 const SELECT_FIELDS =
-  'id,from,toRecipients,subject,receivedDateTime,bodyPreview,isRead,hasAttachments,internetMessageId';
+  'id,from,toRecipients,subject,receivedDateTime,bodyPreview,isRead,hasAttachments,internetMessageId,conversationId';
+
+// Well-known folders a message's parentFolderId is compared against, in the
+// provider-neutral names the API reports.
+const META_FOLDERS: [string, MessageFolder][] = [
+  ['inbox', 'inbox'],
+  ['sentitems', 'sent'],
+  ['junkemail', 'spam'],
+  ['deleteditems', 'trash'],
+  ['drafts', 'drafts'],
+  ['archive', 'archive'],
+];
+
+const POLL_FOLDERS = { INBOX: 'inbox', Sent: 'sentitems' } as const;
 
 // Well-known folder ids resolve to real ids per mailbox; cached so placement
 // checks and cleanup moves do not re-resolve them on every message.
@@ -109,7 +130,7 @@ async function resolveFolderId(accountId: string, wellKnownOrName: string, creat
   const cached = folderIdCache.get(accountId)?.get(wellKnownOrName);
   if (cached) return cached;
   let id: string | undefined;
-  if (['inbox', 'junkemail', 'sentitems', 'archive', 'deleteditems'].includes(wellKnownOrName)) {
+  if (['inbox', 'junkemail', 'sentitems', 'archive', 'deleteditems', 'drafts'].includes(wellKnownOrName)) {
     const res = await graphFetch(accountId, `${GRAPH}/me/mailFolders/${wellKnownOrName}?$select=id`);
     id = ((await res.json()) as { id?: string }).id;
   } else {
@@ -272,6 +293,8 @@ export const microsoftProvider: Provider = {
     return moveTo(accountId, messageId, 'deleteditems');
   },
 
+  // Graph threads a reply on its MIME headers (In-Reply-To / References), so
+  // a Gmail-style threadId has nothing to do here.
   async sendRaw(accountId, raw) {
     await graphFetch(accountId, `${GRAPH}/me/sendMail`, {
       method: 'POST',
@@ -279,7 +302,62 @@ export const microsoftProvider: Provider = {
       body: raw.toString('base64'),
     });
     // Graph sendMail returns 202 Accepted with no message id
-    return null;
+    return { id: null, threadId: null };
+  },
+
+  async findMessageByRfcId(accountId, rfcMessageId) {
+    const id = rfcMessageId.trim();
+    if (!id) return null;
+    const params = new URLSearchParams({
+      $filter: `internetMessageId eq '${id.replace(/'/g, "''")}'`,
+      $select: 'id,conversationId',
+      $top: '1',
+    });
+    // /me/messages spans every folder of the mailbox, Junk and Deleted included.
+    const res = await graphFetch(accountId, `${GRAPH}/me/messages?${params}`);
+    const body = (await res.json()) as { value?: { id: string; conversationId?: string }[] };
+    const hit = body.value?.[0];
+    return hit ? { id: hit.id, threadId: hit.conversationId ?? null } : null;
+  },
+
+  async getMessageMeta(accountId, messageId) {
+    const res = await graphFetch(
+      accountId,
+      `${GRAPH}/me/messages/${encodeURIComponent(messageId)}?$select=conversationId,parentFolderId`,
+    );
+    const body = (await res.json()) as { conversationId?: string; parentFolderId?: string };
+    let folder: MessageFolder | null = null;
+    if (body.parentFolderId) {
+      folder = 'other';
+      for (const [wellKnown, name] of META_FOLDERS) {
+        try {
+          if ((await resolveFolderId(accountId, wellKnown)) === body.parentFolderId) {
+            folder = name;
+            break;
+          }
+        } catch {
+          // a mailbox without that folder (no archive) just is not in it
+        }
+      }
+    }
+    return { threadId: body.conversationId ?? null, folder };
+  },
+
+  async listThreadMessageIds(accountId, threadId, limit) {
+    // $orderby next to a conversationId filter trips Graph's "inefficient
+    // filter" error, so the page is sorted here.
+    const params = new URLSearchParams({
+      $filter: `conversationId eq '${threadId.replace(/'/g, "''")}'`,
+      $select: 'id,receivedDateTime',
+      $top: String(Math.min(limit, 100)),
+    });
+    const res = await graphFetch(accountId, `${GRAPH}/me/messages?${params}`);
+    const body = (await res.json()) as { value?: { id: string; receivedDateTime?: string }[] };
+    return (body.value ?? [])
+      .slice()
+      .sort((a, b) => (a.receivedDateTime ?? '').localeCompare(b.receivedDateTime ?? ''))
+      .slice(0, limit)
+      .map((m) => m.id);
   },
 
   async listFolders(accountId): Promise<Folder[]> {
@@ -330,9 +408,9 @@ export const microsoftProvider: Provider = {
     return Buffer.from(await res.arrayBuffer());
   },
 
-  async initCursor(accountId): Promise<string> {
+  async initCursor(accountId, folder = 'INBOX'): Promise<string> {
     // $deltatoken=latest anchors at "now" without enumerating the mailbox
-    let url = `${GRAPH}/me/mailFolders/inbox/messages/delta?$deltatoken=latest`;
+    let url = `${GRAPH}/me/mailFolders/${POLL_FOLDERS[folder]}/messages/delta?$deltatoken=latest`;
     for (;;) {
       const res = await graphFetch(accountId, url);
       const body = (await res.json()) as {
@@ -347,7 +425,8 @@ export const microsoftProvider: Provider = {
     }
   },
 
-  async pollChanges(accountId, cursor): Promise<PollResult> {
+  // The delta link names its folder, so `folder` only matters on re-anchor.
+  async pollChanges(accountId, cursor, folder = 'INBOX'): Promise<PollResult> {
     const ids: string[] = [];
     let url = assertGraphUrl(cursor);
     for (;;) {
@@ -357,7 +436,7 @@ export const microsoftProvider: Provider = {
       } catch (err) {
         // 410 Gone = delta token expired; re-anchor and skip the gap
         if (err instanceof PermanentError && err.message.includes('410')) {
-          return { newMessageIds: [], nextCursor: await this.initCursor(accountId) };
+          return { newMessageIds: [], nextCursor: await this.initCursor(accountId, folder) };
         }
         throw err;
       }

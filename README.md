@@ -73,11 +73,51 @@ curl -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
 curl -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
   -d '{"provider":"google","expiresInHours":168}' localhost:3000/api/v1/connect-links
 
+# Tag every mailbox connected through the link (an embedding product's
+# partition of one workspace); the tags are signed into the token
+curl -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
+  -d '{"tags":["bz:ws_1"]}' localhost:3000/api/v1/connect-links
+# → {…,"tags":["bz:ws_1"]}
+
 # Revoke every link issued for this workspace and get a fresh one
 curl -X DELETE -H "Authorization: Bearer $KEY" localhost:3000/api/v1/connect-links
 ```
 
+Tags on a link are only ever added to the mailbox (a reconnect through an untagged link keeps the tags it has). Same limits as `PATCH /accounts/:id {tags}`; a link's tags always land, so on a mailbox already at the 25-tag limit its other tags are trimmed instead.
+
 Tokens are HMAC-signed with `MASTER_KEY` and stateless — no rows, no shared secrets to leak. Provider-specific links expire (`CONNECT_LINK_TTL_HOURS`, default 7 days); the hub link is non-expiring and revoked instead, via the dashboard's **Revoke & regenerate** button, `DELETE /api/v1/connect-links`, or the `revoke_connect_links` MCP tool — which invalidates every link handed out so far in one go.
+
+### Return links (embedding the connect flow in another product)
+
+A product that keeps its own customers inside **one** workspace here (Breazy does: one shared org, each customer a tag partition) should never send its users to `/connect`. Instead it mints a short-lived, provider-direct link per click with three extra options, and gets the browser back with a signed result:
+
+```bash
+# the org's connect-return secret: created on first call, the same one after that
+curl -X POST -H "Authorization: Bearer $KEY" localhost:3000/api/v1/connect-links/return-secret
+# → {"secret":"crs_…","configured":true,"created":true}      GET … → {"configured":true}
+# replace it (results in flight then fail; every holder fetches it again):  -d '{"rotate":true}' 
+
+curl -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
+  -d '{"provider":"google","expiresInHours":1,
+       "tags":["bz:ws_1","bzl:link_9"],"claimPrefix":"bz:",
+       "returnUrl":"https://api.example.com/public/connect/return","ref":"cl_link_9"}' \
+  localhost:3000/api/v1/connect-links
+# → {"provider":"google","url":"https://…/auth/google/start?token=…","tags":[…],"returnUrl":"…","ref":"cl_link_9","claimPrefix":"bz:",…}
+```
+
+| Option | Meaning |
+|---|---|
+| `returnUrl` | After the flow (success **and** failure, including a dead link or a disabled provider at `/start`) the browser goes to `returnUrl?r=<base64url JSON>&s=t=<unix>,v1=<hex HMAC-SHA256(secret, "<t>.<r>")>` instead of `/connect`. Its origin must be listed in **`CONNECT_RETURN_ORIGINS`** (comma-separated, empty by default → `400`); needs `provider` (`400`) and a return secret (`409`). |
+| `ref` | Opaque reference (`[A-Za-z0-9_.:-]{1,64}`) echoed in the result. |
+| `claimPrefix` | Exclusive tag prefix (`[A-Za-z0-9_.:-]{1,16}`). `tags` must hold exactly one tag with it. A mailbox already carrying a **different** tag with that prefix is refused with `other_workspace` and left untouched; a mailbox with none (new, or released) is claimed. |
+
+The result `r` decodes to `{"v":1,"rid":"<32 hex>","ref":"cl_link_9","to":"https://api.example.com/public/connect/return","outcome":"connected","provider":"google","accountId":"…","email":"jan@acme.nl","detail":null,"at":1764590000000}`. `outcome` is one of `connected, reconnected, denied, missing_scopes, no_refresh_token, no_mailbox, other_workspace, quota, suspended, link_expired, link_revoked, wrong_provider, provider_disabled, state, provider_error`; `accountId`/`email` are set only when the callback got that far; `detail` (≤ 300 chars) is safe to show and never carries exception text. The receiver should check the signature like a v2 webhook (reject `t` older than ~10 minutes), treat `rid` as single-use, refuse a result whose `to` (the link's `returnUrl`) is not its own URL, and re-read the account with its API key rather than trust `email`. There is one secret per org and any `accounts` key can fetch it, so several deployments of the same product (production and staging) can share an org; a receiver whose copy stops verifying can simply fetch it again. `{"rotate":true}` invalidates results still in flight.
+
+The options are signed into the token (v4: `<scope>.<org>.<version>.<expiry>.<base64url JSON {tags, returnUrl, ref, claimPrefix}>.<hmac>`), so none can be altered. A v4 link revoked while its consent screen was open connects nothing (`link_revoked`); one that merely expired during the 30-minute consent window still completes. Opening a return link on `/connect` never renders the page: it goes back to `returnUrl` as `wrong_provider`.
+
+**`/connect` and tags.** A tagged link's connect page lists only the mailboxes carrying **all** of the link's tags, and shows that count instead of the workspace total, so one org can hold many tenants without a hub link leaking the others. Untagged links (single-tenant use) still list the whole workspace.
+
+**Pausing a mailbox.** `PATCH /api/v1/accounts/:id {"status":"disabled"}` pauses a mailbox (no polling, warmup or sends; `lastError` reads "Paused through the API" and it raises no provider-order ticket); `{"status":"active"}` resumes it, only from `disabled` (`409` otherwise — an `auth_error` mailbox needs a reconnect). Combine with `tags` to release a mailbox from a partition in one call. Both are recorded in the Activity log.
 
 **Guards on what gets stored.** A grant missing `gmail.send`/`gmail.modify` (or `Mail.Send`/`Mail.ReadWrite`) is rejected rather than saved as a mailbox that can never send; so is a grant that comes back without a long-lived refresh token. The plan limit is re-checked at the moment of insert, so parallel connects cannot overshoot it. Re-connecting a mailbox that is already in the workspace refreshes its access instead of creating a duplicate.
 
@@ -168,6 +208,20 @@ curl -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
        "references":["<their-id@example.com>"]}' \
   localhost:3000/api/v1/accounts/$ACCOUNT_ID/messages
 
+# idempotent: resubmitting the same `messageId` within 7 days returns the
+# first job with "deduped": true instead of sending again. On Gmail a reply
+# (`inReplyTo`) is sent into the parent's conversation (the thread is looked
+# up by Message-ID); the 202 carries `threadId` once it is known.
+
+# forward a message (by provider id, or `-` plus ?rfcMessageId=<…>): Fwd:
+# subject, your preface above a "Forwarded message" block, the original's
+# attachments (includeAttachments, default true), References = its chain +
+# its Message-ID. Same queue, size limit, dedup and 202 as a send.
+curl -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
+  -d '{"to":["colleague@example.com"],"text":"FYI","html":"<p>FYI</p>",
+       "messageId":"<fwd-42@yourapp.example>","includeAttachments":true}' \
+  "localhost:3000/api/v1/accounts/$ACCOUNT_ID/messages/$MSG_ID/forward"
+
 # check delivery status / browse the send log
 curl -H "Authorization: Bearer $KEY" localhost:3000/api/v1/accounts/$ACCOUNT_ID/send-jobs
 
@@ -177,7 +231,19 @@ curl -H "Authorization: Bearer $KEY" "localhost:3000/api/v1/accounts/$ACCOUNT_ID
 curl -H "Authorization: Bearer $KEY" "localhost:3000/api/v1/accounts/$ACCOUNT_ID/messages/$MSG_ID"          # parsed: from/to/cc/replyTo, subject, text/html, inReplyTo + references (full thread), attachments[]
 curl -H "Authorization: Bearer $KEY" "localhost:3000/api/v1/accounts/$ACCOUNT_ID/messages/$MSG_ID?format=raw" # rfc822
 curl -H "Authorization: Bearer $KEY" -O "localhost:3000/api/v1/accounts/$ACCOUNT_ID/messages/$MSG_ID/attachments/0"
+# find any message (every folder, sent mail included) by its RFC822 Message-ID
+curl -H "Authorization: Bearer $KEY" "localhost:3000/api/v1/accounts/$ACCOUNT_ID/messages/by-rfc-id?messageId=%3Cid%40host%3E"
+# a whole conversation (Gmail thread / Graph conversation), oldest first, max 100 (?limit=)
+curl -H "Authorization: Bearer $KEY" "localhost:3000/api/v1/accounts/$ACCOUNT_ID/threads/$THREAD_ID"
 ```
+
+A message detail carries, next to the display strings (`from`, `to`, `cc`,
+`replyTo`), the structured `fromAddress {address,name}`, `toList`, `ccList`,
+`replyToList`, the provider `threadId` and `folder` (`inbox`, `sent`, `spam`,
+`trash`, `drafts`, `archive`, `other`), and `headers` — the lower-cased subset
+`auto-submitted`, `precedence`, `x-autoreply`, `x-autorespond`,
+`list-unsubscribe`, `content-type` that tells automatic mail apart. Listings
+add `threadId`, `fromAddress` and (Gmail only) `inReplyTo`.
 
 ### Delivery statistics
 
@@ -366,6 +432,41 @@ outcome events for mail you sent: `message.sent`, `message.failed`,
 `message.bounced`, `message.replied`. Outcome payloads carry a `send` object
 (`jobId`, `messageId`, `subject`, `to`, plus `bounce` or `reply` detail) instead
 of `message`, so one endpoint can drive a delivery dashboard without polling.
+
+**Payload v2.** Create the webhook with `"version": 2` for full messages:
+one event per POST, the delivery id (stable across retries, also in
+`X-OutreachEmailMCP-Delivery`) and creation time inside the body, and the
+account's `tags`:
+
+```
+X-OutreachEmailMCP-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256(secret, "<t>.<raw body>")>
+
+{"id":"<delivery id>","event":"message.received","createdAt":"…",
+ "account":{"id":"…","email":"…","provider":"google","tags":["bz:ws_1"]},
+ "message":{"id":"<provider id>","threadId":"…","folder":"inbox","direction":"in",
+   "messageId":"<…>","inReplyTo":"<…>","references":["<…>"],
+   "from":{"address":"jan@acme.nl","name":"Jan"},"to":[…],"cc":[…],"replyTo":[…],
+   "subject":"…","date":"…","receivedAt":"…","text":"…","html":"…","truncated":false,
+   "snippet":"…","headers":{"auto-submitted":"auto-replied"},
+   "attachments":[{"index":0,"filename":"x.pdf","contentType":"application/pdf","size":1234}],
+   "classified":{"kind":"reply","correlatedJobId":"…","bouncedMessageId":null}}}
+```
+
+`text` is capped at 256 KB and `html` at 512 KB; past that `truncated` is true
+and the rest is one `GET /accounts/:id/messages/:messageId` away. Verify by
+recomputing the HMAC over `"<t>.<raw body>"`, comparing in constant time, and
+rejecting a `t` more than five minutes off. Outcome events (`message.sent`,
+`message.failed`, `message.bounced`, `message.replied`) keep the `send` block
+and add `send.threadId`; `message.bounced` adds `send.bounce.originalMessageId`.
+
+v2 webhooks can also subscribe to **`message.outbound`**: mail sent from the
+mailbox itself (the Gmail / Outlook UI, a phone) and found in its Sent folder,
+same `message` shape with `direction: "out"`, `folder: "sent"` and
+`classified: null`. Anything sent through this gateway (API, SMTP, warmup) is
+never reported. The Sent folder is only polled for workspaces with such a
+webhook, anchored at the first poll (older sent mail is not replayed). Version
+1 webhooks keep the payload and `sha256=` signature above and cannot
+subscribe to `message.outbound`.
 
 Verify the signature, then fetch the full body via the read API using `message.id`. Non-2xx responses are retried up to 6 times with exponential backoff; see delivery history in the UI or `GET /api/v1/webhooks/:id/deliveries`. New mail is detected by polling (default every 60s, `POLL_INTERVAL`); no public inbound URL is required. Webhook targets that resolve to private/loopback addresses are rejected unless `WEBHOOKS_ALLOW_PRIVATE=true`.
 

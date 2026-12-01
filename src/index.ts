@@ -24,6 +24,8 @@ import { apiKeyAuth, registerApiErrorHandler } from './api/plugin.js';
 import { registerAccountRoutes } from './api/accounts.js';
 import { registerSendRoutes } from './api/messages-send.js';
 import { registerReadRoutes } from './api/messages-read.js';
+import { registerForwardRoutes } from './api/messages-forward.js';
+import { registerThreadRoutes } from './api/threads.js';
 import { registerSendLogRoutes } from './api/send-log.js';
 import { registerWebhookRoutes } from './api/webhooks.js';
 import { registerStatsRoutes } from './api/stats.js';
@@ -104,6 +106,8 @@ async function main() {
       registerAccountRoutes(api);
       registerSendRoutes(api);
       registerReadRoutes(api);
+      registerForwardRoutes(api);
+      registerThreadRoutes(api);
       registerSendLogRoutes(api);
       registerWebhookRoutes(api);
       registerStatsRoutes(api);

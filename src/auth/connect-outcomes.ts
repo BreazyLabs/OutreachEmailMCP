@@ -136,7 +136,9 @@ export function describeOutcome(code: OutcomeCode, ctx: OutcomeContext = {}): Co
         code,
         tone: 'error',
         title: 'Mailbox belongs to another workspace',
-        detail: `${mailbox(ctx)} is already connected in a different workspace on this server, and a mailbox can only live in one.`,
+        // Also the answer when a link with a claim prefix meets a mailbox
+        // already claimed by another partition of the same workspace.
+        detail: `${mailbox(ctx)} is already connected to a different workspace, and a mailbox can only belong to one.`,
         fix: 'Ask an admin to disconnect it there first, or use a different mailbox.',
         canRetry: true,
       };

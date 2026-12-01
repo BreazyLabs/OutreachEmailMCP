@@ -13,7 +13,7 @@
 
 import { eq } from 'drizzle-orm';
 import { db, schema } from '../db/index.js';
-import { dispatchEvent } from '../inbound/webhooks.js';
+import { dispatchEvent, sendOutcomeV2, type SendOutcomePayload } from '../inbound/webhooks.js';
 import type { Account } from '../db/schema.js';
 
 export function emitSendOutcome(account: Account, jobId: string): void {
@@ -32,19 +32,17 @@ export function emitSendOutcome(account: Account, jobId: string): void {
   } catch {
     // An unparseable envelope must not cost us the event.
   }
-  dispatchEvent(
-    {
-      event: job.status === 'sent' ? 'message.sent' : 'message.failed',
-      account: { id: account.id, email: account.email, provider: account.provider },
-      send: {
-        jobId: job.id,
-        messageId: job.messageId,
-        providerMessageId: job.providerMessageId,
-        subject: job.subject,
-        to,
-        error: job.status === 'failed' ? job.lastError : null,
-      },
+  const payload: SendOutcomePayload = {
+    event: job.status === 'sent' ? 'message.sent' : 'message.failed',
+    account: { id: account.id, email: account.email, provider: account.provider },
+    send: {
+      jobId: job.id,
+      messageId: job.messageId,
+      providerMessageId: job.providerMessageId,
+      subject: job.subject,
+      to,
+      error: job.status === 'failed' ? job.lastError : null,
     },
-    account.orgId,
-  );
+  };
+  dispatchEvent(payload, account.orgId, sendOutcomeV2(account, payload, job));
 }
