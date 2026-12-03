@@ -79,3 +79,31 @@ describe('messageDetailOf', () => {
     ]);
   });
 });
+
+describe('inline images in the HTML', () => {
+  it('with keepCidLinks the HTML keeps cid: links (no data: URLs)', async () => {
+    const mime = [
+      'From: dion@acme.nl',
+      'To: us@breazy.app',
+      'Subject: Re: hi',
+      'Message-ID: <m-2@acme.nl>',
+      'Content-Type: multipart/related; boundary="rel"',
+      '',
+      '--rel',
+      'Content-Type: text/html',
+      '',
+      '<p>Hoi</p><img src="cid:logo-1@acme.nl">',
+      '--rel',
+      'Content-Type: image/png; name="logo.png"',
+      'Content-Disposition: inline; filename="logo.png"',
+      'Content-ID: <logo-1@acme.nl>',
+      'Content-Transfer-Encoding: base64',
+      '',
+      'iVBORw0KGgo=',
+      '--rel--',
+    ].join('\r\n');
+    const detail = messageDetailOf('p-10', await simpleParser(Buffer.from(mime), { keepCidLinks: true }), false);
+    expect(detail.html).toContain('src="cid:logo-1@acme.nl"');
+    expect(detail.html).not.toContain('data:image');
+  });
+});

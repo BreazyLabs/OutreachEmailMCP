@@ -37,7 +37,9 @@ export async function loadMessageDetail(
     provider.getMessageRaw(account.id, messageId),
     provider.getMessageMeta(account.id, messageId).catch((): MessageMeta | null => null),
   ]);
-  const parsed = await simpleParser(raw);
+  // cid: links stay as they are: the client shows inline images from their attachment (contentId),
+  // instead of every image inlined into the HTML as a data: URL.
+  const parsed = await simpleParser(raw, { keepCidLinks: true });
   const merged: MessageMeta = {
     threadId: meta?.threadId ?? knownThreadId,
     folder: meta?.folder ?? null,
