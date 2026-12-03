@@ -40,4 +40,42 @@ describe('messageDetailOf', () => {
     const detail = messageDetailOf('p-3', parsed, true);
     expect(detail).toMatchObject({ replyTo: null, references: [], inReplyTo: null, cc: null, warmup: true });
   });
+
+  it('an inline image carries its Content-ID; a plain file does not', async () => {
+    const mime = [
+      'From: dion@acme.nl',
+      'To: us@breazy.app',
+      'Subject: Re: hi',
+      'Message-ID: <m-1@acme.nl>',
+      'Content-Type: multipart/mixed; boundary="mix"',
+      '',
+      '--mix',
+      'Content-Type: multipart/related; boundary="rel"',
+      '',
+      '--rel',
+      'Content-Type: text/html',
+      '',
+      '<p>Hoi</p><img src="cid:logo-1@acme.nl">',
+      '--rel',
+      'Content-Type: image/png; name="logo.png"',
+      'Content-Disposition: inline; filename="logo.png"',
+      'Content-ID: <logo-1@acme.nl>',
+      'Content-Transfer-Encoding: base64',
+      '',
+      'iVBORw0KGgo=',
+      '--rel--',
+      '--mix',
+      'Content-Type: application/pdf; name="plan.pdf"',
+      'Content-Disposition: attachment; filename="plan.pdf"',
+      'Content-Transfer-Encoding: base64',
+      '',
+      'JVBERi0=',
+      '--mix--',
+    ].join('\r\n');
+    const detail = messageDetailOf('p-9', await simpleParser(Buffer.from(mime)), false);
+    expect(detail.attachments).toEqual([
+      expect.objectContaining({ filename: 'logo.png', contentId: 'logo-1@acme.nl', inline: true }),
+      expect.not.objectContaining({ contentId: expect.anything() }),
+    ]);
+  });
 });

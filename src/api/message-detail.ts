@@ -32,6 +32,16 @@ function headerText(parsed: ParsedMail, name: string): string | null {
   return line.slice(line.indexOf(':') + 1).replace(/\r?\n[ \t]+/g, ' ').trim();
 }
 
+/**
+ * How the HTML refers to an attachment: its Content-ID (no angle brackets), and whether it is shown
+ * inline (`cid:` in the HTML, or Content-Disposition inline). Empty when it is a plain file.
+ */
+export function inlineRef(a: ParsedMail['attachments'][number]): { contentId?: string; inline?: boolean } {
+  const contentId = (a.cid ?? a.contentId ?? '').replace(/^<|>$/g, '').trim();
+  const inline = a.related === true || a.contentDisposition === 'inline';
+  return { ...(contentId ? { contentId } : {}), ...(inline ? { inline: true } : {}) };
+}
+
 export function detailHeaders(parsed: ParsedMail): Record<string, string> {
   const out: Record<string, string> = {};
   for (const name of DETAIL_HEADERS) {
@@ -92,6 +102,7 @@ export function messageDetailOf(
       filename: a.filename ?? `attachment-${index}`,
       contentType: a.contentType,
       size: a.size,
+      ...inlineRef(a),
     })),
   };
 }

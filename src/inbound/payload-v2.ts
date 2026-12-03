@@ -9,7 +9,7 @@
 
 import type { ParsedMail } from 'mailparser';
 import { addressList, firstAddress } from '../utils/addresses.js';
-import { detailHeaders, referencesOf } from '../api/message-detail.js';
+import { detailHeaders, inlineRef, referencesOf } from '../api/message-detail.js';
 import type { MessageV2 } from './webhooks.js';
 
 export const V2_TEXT_MAX_BYTES = 256 * 1024;
@@ -63,6 +63,7 @@ export function messageV2(input: MessageV2Input): MessageV2 {
       filename: a.filename ?? `attachment-${index}`,
       contentType: a.contentType,
       size: a.size,
+      ...inlineRef(a),
     })),
     classified: input.classified,
   };

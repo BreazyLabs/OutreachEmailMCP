@@ -101,7 +101,8 @@ export interface MessageV2 {
   truncated: boolean;
   snippet: string | null;
   headers: Record<string, string>;
-  attachments: { index: number; filename: string; contentType: string; size: number }[];
+  /** `contentId` / `inline`: an image the HTML shows itself (`<img src="cid:…">`), not a file to download. */
+  attachments: { index: number; filename: string; contentType: string; size: number; contentId?: string; inline?: boolean }[];
   /** How the proxy read it: a reply or bounce correlated to one of its sends. */
   classified: {
     kind: 'reply' | 'bounce' | 'normal';
