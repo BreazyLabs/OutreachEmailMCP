@@ -454,7 +454,7 @@
         </div>
         <div class="field">
           <label>Daily cap</label>
-          <span style="font-size:0.9rem"><%= overview.org.dailyCap %> per mailbox<% if (overview.org.dailyCap < instanceCap) { %> <span class="muted">(plan limit)</span><% } %></span>
+          <span style="font-size:0.9rem"><%= overview.org.dailyCap %> per mailbox</span>
         </div>
       </div>
       <div class="note <%= llm.configured ? (llm.breakerOpen ? 'bad' : 'ok') : '' %>" style="margin-top:0.4rem">

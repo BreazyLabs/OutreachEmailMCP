@@ -26,8 +26,8 @@ export function normalizeTag(raw: string): string {
   return raw.replace(/[,;]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, MAX_TAG_LENGTH);
 }
 
-/** Case-insensitive de-duplication that keeps the first spelling, sorted. */
-export function normalizeTags(raw: Iterable<string>): string[] {
+/** Case-insensitive de-duplication that keeps the first spelling, sorted, at most `max`. */
+export function normalizeTags(raw: Iterable<string>, max = MAX_TAGS_PER_ACCOUNT): string[] {
   const seen = new Map<string, string>();
   for (const r of raw) {
     const t = normalizeTag(r);
@@ -35,7 +35,7 @@ export function normalizeTags(raw: Iterable<string>): string[] {
     const k = t.toLowerCase();
     if (!seen.has(k)) seen.set(k, t);
   }
-  return [...seen.values()].sort((a, b) => a.localeCompare(b)).slice(0, MAX_TAGS_PER_ACCOUNT);
+  return [...seen.values()].sort((a, b) => a.localeCompare(b)).slice(0, max);
 }
 
 /** The tags that start with `prefix`, compared case-insensitively. */

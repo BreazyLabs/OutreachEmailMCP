@@ -32,7 +32,7 @@ export interface ConnectResult {
   /** Only when the callback got as far as an account. */
   accountId: string | null;
   email: string | null;
-  /** Human-readable specifics (quota message, missing scopes). Max 300 chars. */
+  /** Human-readable specifics (suspension message, missing scopes). Max 300 chars. */
   detail: string | null;
   /** Epoch ms when the result was produced. */
   at: number;

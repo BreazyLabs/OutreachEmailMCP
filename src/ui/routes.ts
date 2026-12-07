@@ -24,9 +24,8 @@ import {
   createOrgWithOwner,
   countAccounts,
   countSendsLast24h,
-  planLimits,
   getOrg,
-  QuotaError,
+  OrgSuspendedError,
 } from '../tenancy/orgs.js';
 import { adoptAccount, AdoptError } from '../accounts/adopt.js';
 import {
@@ -391,7 +390,7 @@ export function registerUiRoutes(app: FastifyInstance) {
         return reply.redirect('/ui?notice=' + encodeURIComponent(`Moved ${account.email} to ${targetName}.`));
       } catch (err) {
         if (err instanceof AdoptError) return reply.redirect(`${back}?error=` + encodeURIComponent(err.message));
-        if (err instanceof QuotaError) return reply.redirect(`${back}?error=` + encodeURIComponent(`That workspace is full or suspended: ${err.message}`));
+        if (err instanceof OrgSuspendedError) return reply.redirect(`${back}?error=` + encodeURIComponent(`That workspace is suspended: ${err.message}`));
         throw err;
       }
     },
@@ -645,16 +644,13 @@ export function registerUiRoutes(app: FastifyInstance) {
     const session = guard(req, reply);
     if (!session) return;
     if (!config.SAAS_MODE) return reply.redirect('/ui');
-    const limits = planLimits(session.org);
     return reply.view('billing.ejs', {
       ...baseLocals(req, session),
       page: 'billing',
       org: session.org,
       usage: {
         accounts: countAccounts(session.org.id),
-        maxAccounts: limits.maxAccounts,
         sends24h: countSendsLast24h(session.org.id),
-        dailySends: limits.dailySends,
       },
     });
   });

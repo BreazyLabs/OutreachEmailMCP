@@ -1,4 +1,4 @@
-import { sqliteTable, text, integer, uniqueIndex, index } from 'drizzle-orm/sqlite-core';
+import { sqliteTable, text, integer, uniqueIndex, index, primaryKey } from 'drizzle-orm/sqlite-core';
 
 // Tenancy: every customer-facing resource hangs off an org. Self-hosted mode
 // uses a single auto-seeded org (DEFAULT_ORG_ID) and hides all of this.
@@ -83,6 +83,28 @@ export const accounts = sqliteTable(
     updatedAt: integer('updated_at').notNull(),
   },
   (t) => [uniqueIndex('accounts_provider_email').on(t.provider, t.email)],
+);
+
+// A mailbox shared with another workspace besides its owner (accounts.org_id).
+// The sharee may read it, send through it, get its webhooks and edit its
+// share-prefixed tags; everything else stays with the owner (see
+// accounts/shares.ts). Goes with the mailbox; adopting it into a workspace it
+// is shared with drops that row.
+export const accountShares = sqliteTable(
+  'account_shares',
+  {
+    accountId: text('account_id')
+      .notNull()
+      .references(() => accounts.id, { onDelete: 'cascade' }),
+    orgId: text('org_id')
+      .notNull()
+      .references(() => orgs.id, { onDelete: 'cascade' }),
+    // This workspace's own share-prefixed tags (`bz:`, `bzl:`) on the
+    // mailbox, kept apart from the owner's accounts.tags_json.
+    tagsJson: text('tags_json'),
+    createdAt: integer('created_at').notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.accountId, t.orgId] }), index('account_shares_org').on(t.orgId)],
 );
 
 export const oauthTokens = sqliteTable('oauth_tokens', {
@@ -564,6 +586,7 @@ export type WarmupTask = typeof warmupTasks.$inferSelect;
 export type WarmupScript = typeof warmupScripts.$inferSelect;
 export type User = typeof users.$inferSelect;
 export type Account = typeof accounts.$inferSelect;
+export type AccountShare = typeof accountShares.$inferSelect;
 export type OauthTokenRow = typeof oauthTokens.$inferSelect;
 export type SendJob = typeof sendJobs.$inferSelect;
 export type Webhook = typeof webhooks.$inferSelect;

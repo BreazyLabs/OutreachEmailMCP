@@ -371,8 +371,8 @@ describe('nothing of a return-URL flow is shown on this server', () => {
 
   it('without a secret the browser still goes back, unsigned', async () => {
     const { connectReturnFallback } = await import('../auth/connect-return.js');
-    expect(connectReturnFallback(RETURN, 'quota')).toBe(`${RETURN}?e=quota`);
-    expect(connectReturnFallback('https://evil.example/x', 'quota')).toBeNull();
+    expect(connectReturnFallback(RETURN, 'suspended')).toBe(`${RETURN}?e=suspended`);
+    expect(connectReturnFallback('https://evil.example/x', 'suspended')).toBeNull();
   });
 });
 
@@ -394,7 +394,7 @@ describe('/connect never shows the whole shared org', () => {
     };
     const a = await page(['bz:ws_a']);
     expect(a.accounts.map((x) => x.email).sort()).toEqual(['a@acme.test', 'new@acme.test', 'slow@acme.test']);
-    expect(a.usage).toMatchObject({ used: 3, max: null });
+    expect(a.usage).toEqual({ used: 3 });
     expect((await page(['bz:ws_b'])).accounts.map((x) => x.email)).toEqual(['b@other.test']);
     expect((await page(['bz:ws_a', 'bzl:link_a'])).accounts.map((x) => x.email)).toEqual(['a@acme.test']);
     // Untagged links (single-tenant use) still show the workspace.

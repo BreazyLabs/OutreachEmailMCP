@@ -9,14 +9,14 @@ import { logActivity } from '../observability/activity.js';
 import { getAccessToken } from '../auth/tokens.js';
 import { mailboxIsReachable } from '../providers/oauth.js';
 import { loadTlsMaterial } from '../smtp/certs.js';
-import { countAccounts, countSendsLast24h, planLimits } from '../tenancy/orgs.js';
+import { countAccounts } from '../tenancy/orgs.js';
 import { buildMime } from '../api/messages-send.js';
 import { enqueueSend } from '../queue/sendQueue.js';
 import { orgWarmupOverview, stalledAccounts, warmupTaskFailures24h } from '../warmup/stats.js';
 import type { Account, Org } from '../db/schema.js';
 
 // A daily sweep over everything that can quietly stop working: mailbox access,
-// tokens, the send queue, inbound polling, webhooks, quotas, TLS material and
+// tokens, the send queue, inbound polling, webhooks, TLS material and
 // disk. Anything that would otherwise only show up as silence gets mailed out.
 
 export type Severity = 'critical' | 'warning';
@@ -208,37 +208,6 @@ function checkWebhooks(orgId: string): Finding[] {
       detail: `Most recent: HTTP ${failed[0]?.responseStatus ?? '-'} ${failed[0]?.lastError ?? ''}`.trim(),
     },
   ];
-}
-
-function checkQuotas(org: Org): Finding[] {
-  const findings: Finding[] = [];
-  const limits = planLimits(org);
-  if (Number.isFinite(limits.maxAccounts)) {
-    const used = countAccounts(org.id);
-    if (used >= limits.maxAccounts) {
-      findings.push({
-        severity: 'warning',
-        area: 'quota',
-        title: `Mailbox limit reached (${used}/${limits.maxAccounts})`,
-        detail: `No further mailboxes can be connected on the ${org.plan} plan.`,
-      });
-    }
-  }
-  if (Number.isFinite(limits.dailySends)) {
-    const sends = countSendsLast24h(org.id);
-    if (sends >= limits.dailySends * 0.8) {
-      findings.push({
-        severity: sends >= limits.dailySends ? 'critical' : 'warning',
-        area: 'quota',
-        title: `Daily send quota at ${sends}/${limits.dailySends}`,
-        detail:
-          sends >= limits.dailySends
-            ? 'Further sends are being deferred until the window rolls.'
-            : 'Approaching the plan limit for the last 24h.',
-      });
-    }
-  }
-  return findings;
 }
 
 // Infrastructure the whole instance shares, not any one workspace.
@@ -445,7 +414,6 @@ export async function runHealthCheck(org: Org, includeInfrastructure: boolean): 
     ...checkSendQueue(accountIds),
     ...checkInboundPolling(accounts),
     ...checkWebhooks(org.id),
-    ...checkQuotas(org),
     ...checkWarmup(org),
     ...checkRecentFailures(org.id),
     ...(includeInfrastructure ? checkInfrastructure() : []),

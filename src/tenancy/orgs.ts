@@ -8,9 +8,9 @@ import type { Org } from '../db/schema.js';
 export const DEFAULT_ORG_ID = 'org_default';
 export const SELFHOST_ADMIN_EMAIL = 'admin@localhost';
 
-export class QuotaError extends Error {
-  readonly kind = 'quota';
-}
+// A workspace that may not act right now (unknown or suspended). API 429 /
+// SMTP 452: the client keeps the mail and retries later.
+export class OrgSuspendedError extends Error {}
 
 // Idempotent boot seed: the default org always exists (CLI tools and
 // self-hosted mode depend on it); in self-hosted mode an admin user row is
@@ -70,28 +70,10 @@ export function getOrg(orgId: string): Org | undefined {
   return db.select().from(schema.orgs).where(eq(schema.orgs.id, orgId)).get();
 }
 
-export interface PlanLimits {
-  maxAccounts: number;
-  dailySends: number;
-}
-
-// A quota of 0 means unlimited (Infinity), which every consumer already
-// handles through Number.isFinite checks.
-const orUnlimited = (n: number) => (n > 0 ? n : Infinity);
-
-export function planLimits(org: Org): PlanLimits {
-  if (!config.SAAS_MODE) return { maxAccounts: Infinity, dailySends: Infinity };
-  if (org.plan === 'pro') {
-    return {
-      maxAccounts: orUnlimited(config.PLAN_PRO_MAX_ACCOUNTS),
-      dailySends: orUnlimited(config.PLAN_PRO_DAILY_SENDS),
-    };
-  }
-  return {
-    maxAccounts: orUnlimited(config.PLAN_FREE_MAX_ACCOUNTS),
-    dailySends: orUnlimited(config.PLAN_FREE_DAILY_SENDS),
-  };
-}
+// There are no plan limits on mailboxes or sends: a workspace may connect and
+// send as much as it likes. Only a suspended workspace is stopped. What a
+// single mailbox may send (warmup ramp, provider rate limits) is enforced per
+// mailbox elsewhere. The counts below are usage figures for display.
 
 export function countAccounts(orgId: string): number {
   const row = sqlite
@@ -110,28 +92,10 @@ export function countSendsLast24h(orgId: string): number {
   return row.n;
 }
 
-// Throws QuotaError when the org may not add another connected account.
-export function assertCanAddAccount(orgId: string): void {
+// Throws OrgSuspendedError when the org is unknown or suspended: it may then
+// neither add mailboxes nor send.
+export function assertOrgActive(orgId: string): void {
   const org = getOrg(orgId);
-  if (!org) throw new QuotaError('Unknown organization');
-  if (org.status !== 'active') throw new QuotaError('Organization is suspended');
-  const limits = planLimits(org);
-  if (countAccounts(orgId) >= limits.maxAccounts) {
-    throw new QuotaError(
-      `Account limit reached (${limits.maxAccounts} on the ${org.plan} plan). Upgrade to connect more.`,
-    );
-  }
-}
-
-// Throws QuotaError when the org may not send right now.
-export function assertCanSend(orgId: string): void {
-  const org = getOrg(orgId);
-  if (!org) throw new QuotaError('Unknown organization');
-  if (org.status !== 'active') throw new QuotaError('Organization is suspended');
-  const limits = planLimits(org);
-  if (limits.dailySends !== Infinity && countSendsLast24h(orgId) >= limits.dailySends) {
-    throw new QuotaError(
-      `Daily send limit reached (${limits.dailySends}/24h on the ${org.plan} plan). Try later or upgrade.`,
-    );
-  }
+  if (!org) throw new OrgSuspendedError('Unknown organization');
+  if (org.status !== 'active') throw new OrgSuspendedError('Organization is suspended');
 }

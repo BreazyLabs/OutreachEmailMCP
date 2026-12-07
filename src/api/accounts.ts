@@ -19,6 +19,7 @@ import { config } from '../config.js';
 import { loadAccount, orgOf, requireScope } from './plugin.js';
 import { normalizeTags, parseTags, setAccountTags, MAX_TAG_LENGTH, MAX_TAGS_PER_ACCOUNT } from '../accounts/tags.js';
 import { namesFor, setAccountNames, refreshAccountProfiles } from '../accounts/profile.js';
+import { accountsSharedWith, setSharedTags, SHARE_TAG_PREFIXES, tagsFor } from '../accounts/shares.js';
 
 const idList = (v: string | undefined) => (v ? v.split(',').map((s) => s.trim()).filter(Boolean) : undefined);
 
@@ -50,29 +51,52 @@ export function publicAccount(a: typeof schema.accounts.$inferSelect) {
   };
 }
 
+// The account as the requesting workspace sees it: `shared` says whether it
+// is only shared with that workspace, and then `ownerOrgId` names the owner;
+// `tags` are that workspace's view (accounts/shares.ts tagsFor).
+export function accountView(a: typeof schema.accounts.$inferSelect, orgId: string) {
+  const shared = a.orgId !== orgId;
+  return { ...publicAccount(a), tags: tagsFor(a, orgId), shared, ...(shared ? { ownerOrgId: a.orgId } : {}) };
+}
+
 export function registerAccountRoutes(app: FastifyInstance) {
   app.get<{ Querystring: { tag?: string } }>('/accounts', async (req, reply) => {
     if (!requireScope(req, reply, 'read')) return;
-    const rows = db
-      .select()
-      .from(schema.accounts)
-      .where(eq(schema.accounts.orgId, orgOf(req)))
-      .orderBy(desc(schema.accounts.createdAt))
-      .all();
+    const orgId = orgOf(req);
+    // Owned mailboxes first, then those shared with this workspace.
+    const rows = [
+      ...db
+        .select()
+        .from(schema.accounts)
+        .where(eq(schema.accounts.orgId, orgId))
+        .orderBy(desc(schema.accounts.createdAt))
+        .all(),
+      ...accountsSharedWith(orgId),
+    ];
     const tag = req.query.tag?.trim().toLowerCase();
     const list = tag
-      ? rows.filter((a) => parseTags(a.tagsJson).some((t) => t.toLowerCase() === tag))
+      ? rows.filter((a) => tagsFor(a, orgId).some((t) => t.toLowerCase() === tag))
       : rows;
-    return list.map(publicAccount);
+    return list.map((a) => accountView(a, orgId));
   });
 
   // Tags, names and the paused state are what a caller edits directly: the
-  // rest is owned by the provider connection.
+  // rest is owned by the provider connection. A workspace the mailbox is
+  // shared with may only edit its share-prefixed tags (accounts/shares.ts).
   app.patch<{ Params: { accountId: string } }>('/accounts/:accountId', async (req, reply) => {
     if (!requireScope(req, reply, 'accounts')) return;
-    const account = loadAccount(req.params.accountId, req);
+    const account = loadAccount(req.params.accountId, req, 'use');
     if (!account) return reply.code(404).send({ error: 'Unknown account' });
     const input = accountTagsSchema.parse(req.body ?? {});
+    if (account.orgId !== orgOf(req)) {
+      if (input.status || input.firstName !== undefined || input.lastName !== undefined || input.displayName !== undefined) {
+        return reply.code(403).send({
+          error: `This mailbox is shared with your workspace: only tags starting with ${SHARE_TAG_PREFIXES.join(' or ')} can be changed here`,
+        });
+      }
+      if (input.tags) setSharedTags(account, orgOf(req), input.tags);
+      return accountView(account, orgOf(req));
+    }
     // Status first: a refused re-enable must not leave half the edit applied.
     if (input.status) {
       const res = setAccountStatus(account, input.status);
@@ -93,7 +117,7 @@ export function registerAccountRoutes(app: FastifyInstance) {
       setAccountNames(account.id, { firstName: input.firstName, lastName: input.lastName, displayName: input.displayName });
     }
     const fresh = db.select().from(schema.accounts).where(eq(schema.accounts.id, account.id)).get();
-    return publicAccount(fresh ?? account);
+    return accountView(fresh ?? account, orgOf(req));
   });
 
   // CSV with per-account SMTP settings for this proxy (auto-creates missing
@@ -204,9 +228,9 @@ export function registerAccountRoutes(app: FastifyInstance) {
 
   app.get<{ Params: { accountId: string } }>('/accounts/:accountId', async (req, reply) => {
     if (!requireScope(req, reply, 'read')) return;
-    const account = loadAccount(req.params.accountId, req);
+    const account = loadAccount(req.params.accountId, req, 'use');
     if (!account) return reply.code(404).send({ error: 'Unknown account' });
-    return publicAccount(account);
+    return accountView(account, orgOf(req));
   });
 
   // Transaction log: every operation with pass/fail, filterable.

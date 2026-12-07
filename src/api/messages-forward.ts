@@ -30,7 +30,7 @@ export function registerForwardRoutes(app: FastifyInstance) {
     '/accounts/:accountId/messages/:messageId/forward',
     async (req, reply) => {
       if (!requireScope(req, reply, 'send')) return;
-      const account = loadAccount(req.params.accountId, req);
+      const account = loadAccount(req.params.accountId, req, 'use');
       if (!account) return reply.code(404).send({ error: 'Unknown account' });
       if (account.status === 'disabled') {
         return reply.code(409).send({ error: 'Account is disabled' });

@@ -24,7 +24,7 @@ export function registerThreadRoutes(app: FastifyInstance) {
     '/accounts/:accountId/threads/:threadId',
     async (req, reply) => {
       if (!requireScope(req, reply, 'read')) return;
-      const account = loadAccount(req.params.accountId, req);
+      const account = loadAccount(req.params.accountId, req, 'use');
       if (!account) return reply.code(404).send({ error: 'Unknown account' });
       const { limit } = threadQuery.parse(req.query);
       const ids = await providerFor(account.provider).listThreadMessageIds(

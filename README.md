@@ -57,9 +57,9 @@ Scopes used: `Mail.Send`, `Mail.ReadWrite`, `User.Read`, `offline_access` (`Mail
 
 The dashboard shows an **onboarding link** — one signed URL that opens a connect page *without* requiring the admin login. Hand it to whoever adds mailboxes (a teammate, a VA, an automation) and they open it once per mailbox.
 
-**One link, many mailboxes.** Nothing about the link is consumed by use, and it does not expire by default. Each visit shows the workspace, how many mailboxes are connected against the plan limit, which ones are already in (so nobody adds a duplicate), and buttons for every configured provider. After each consent round-trip the browser comes back to the same page with the result, ready for the next mailbox. Concurrent flows are supported — the same link can be open in several tabs at once.
+**One link, many mailboxes.** Nothing about the link is consumed by use, and it does not expire by default. Each visit shows the workspace, how many mailboxes are connected, which ones are already in (so nobody adds a duplicate), and buttons for every configured provider. After each consent round-trip the browser comes back to the same page with the result, ready for the next mailbox. Concurrent flows are supported — the same link can be open in several tabs at once.
 
-**Failures are explained where they happen.** Consent cancelled, permission checkboxes left unticked, mailbox already in another workspace, plan limit reached, link expired or revoked, provider outage — each renders a plain-language page saying what happened and what to do next, and is recorded in the Activity log for the admin. Nothing is written when a connect fails, so retrying is always safe.
+**Failures are explained where they happen.** Consent cancelled, permission checkboxes left unticked, mailbox already in another workspace, workspace suspended, link expired or revoked, provider outage — each renders a plain-language page saying what happened and what to do next, and is recorded in the Activity log for the admin. Nothing is written when a connect fails, so retrying is always safe.
 
 Mint links programmatically:
 
@@ -111,7 +111,7 @@ curl -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
 | `ref` | Opaque reference (`[A-Za-z0-9_.:-]{1,64}`) echoed in the result. |
 | `claimPrefix` | Exclusive tag prefix (`[A-Za-z0-9_.:-]{1,16}`). `tags` must hold exactly one tag with it. A mailbox already carrying a **different** tag with that prefix is refused with `other_workspace` and left untouched; a mailbox with none (new, or released) is claimed. |
 
-The result `r` decodes to `{"v":1,"rid":"<32 hex>","ref":"cl_link_9","to":"https://api.example.com/public/connect/return","outcome":"connected","provider":"google","accountId":"…","email":"jan@acme.nl","detail":null,"at":1764590000000}`. `outcome` is one of `connected, reconnected, denied, missing_scopes, no_refresh_token, no_mailbox, other_workspace, quota, suspended, link_expired, link_revoked, wrong_provider, provider_disabled, state, provider_error`; `accountId`/`email` are set only when the callback got that far; `detail` (≤ 300 chars) is safe to show and never carries exception text. The receiver should check the signature like a v2 webhook (reject `t` older than ~10 minutes), treat `rid` as single-use, refuse a result whose `to` (the link's `returnUrl`) is not its own URL, and re-read the account with its API key rather than trust `email`. There is one secret per org and any `accounts` key can fetch it, so several deployments of the same product (production and staging) can share an org; a receiver whose copy stops verifying can simply fetch it again. `{"rotate":true}` invalidates results still in flight.
+The result `r` decodes to `{"v":1,"rid":"<32 hex>","ref":"cl_link_9","to":"https://api.example.com/public/connect/return","outcome":"connected","provider":"google","accountId":"…","email":"jan@acme.nl","detail":null,"at":1764590000000}`. `outcome` is one of `connected, reconnected, denied, missing_scopes, no_refresh_token, no_mailbox, other_workspace, suspended, link_expired, link_revoked, wrong_provider, provider_disabled, state, provider_error`; `accountId`/`email` are set only when the callback got that far; `detail` (≤ 300 chars) is safe to show and never carries exception text. The receiver should check the signature like a v2 webhook (reject `t` older than ~10 minutes), treat `rid` as single-use, refuse a result whose `to` (the link's `returnUrl`) is not its own URL, and re-read the account with its API key rather than trust `email`. There is one secret per org and any `accounts` key can fetch it, so several deployments of the same product (production and staging) can share an org; a receiver whose copy stops verifying can simply fetch it again. `{"rotate":true}` invalidates results still in flight.
 
 The options are signed into the token (v4: `<scope>.<org>.<version>.<expiry>.<base64url JSON {tags, returnUrl, ref, claimPrefix}>.<hmac>`), so none can be altered. A v4 link revoked while its consent screen was open connects nothing (`link_revoked`); one that merely expired during the 30-minute consent window still completes. Opening a return link on `/connect` never renders the page: it goes back to `returnUrl` as `wrong_provider`.
 
@@ -119,7 +119,7 @@ The options are signed into the token (v4: `<scope>.<org>.<version>.<expiry>.<ba
 
 **Pausing a mailbox.** `PATCH /api/v1/accounts/:id {"status":"disabled"}` pauses a mailbox (no polling, warmup or sends; `lastError` reads "Paused through the API" and it raises no provider-order ticket); `{"status":"active"}` resumes it, only from `disabled` (`409` otherwise — an `auth_error` mailbox needs a reconnect). Combine with `tags` to release a mailbox from a partition in one call. Both are recorded in the Activity log.
 
-**Guards on what gets stored.** A grant missing `gmail.send`/`gmail.modify` (or `Mail.Send`/`Mail.ReadWrite`) is rejected rather than saved as a mailbox that can never send; so is a grant that comes back without a long-lived refresh token. The plan limit is re-checked at the moment of insert, so parallel connects cannot overshoot it. Re-connecting a mailbox that is already in the workspace refreshes its access instead of creating a duplicate.
+**Guards on what gets stored.** A grant missing `gmail.send`/`gmail.modify` (or `Mail.Send`/`Mail.ReadWrite`) is rejected rather than saved as a mailbox that can never send; so is a grant that comes back without a long-lived refresh token. The workspace is re-checked at the moment of insert, so one suspended mid-flow gets nothing added. Re-connecting a mailbox that is already in the workspace refreshes its access instead of creating a duplicate.
 
 ## Connect to your sequencer (CSV export)
 
@@ -170,7 +170,7 @@ The gateway is an **MCP server** (Streamable HTTP) at `POST /mcp`, authenticated
 
 | Tool | Needs | Does |
 |---|---|---|
-| `list_accounts` | read | Connected accounts + status |
+| `list_accounts` | read | Connected accounts + status (also those shared with the workspace, `shared: true`) |
 | `list_folders` / `list_messages` / `get_message` | read | Browse and read mail |
 | `list_send_jobs` / `get_send_status` | read | Delivery log / job status |
 | `send_email` | send | Queue an email (to/cc/bcc, text/html, reply threading via `inReplyTo`) |
@@ -319,7 +319,7 @@ not exist.
 curl -X POST -H "Authorization: Bearer $ADMIN_API_KEY" -H "Content-Type: application/json" \
   -d '{"name":"Acme Corp","email":"acme@yourapp.internal","plan":"pro"}' \
   localhost:3000/api/v1/admin/orgs
-# → {"created":true,"org":{"id":"…","plan":"pro","limits":{…},"accounts":[]},"apiKey":"oem_live_…"}
+# → {"created":true,"org":{"id":"…","plan":"pro","accounts":[]},"apiKey":"oem_live_…"}
 
 curl -H "Authorization: Bearer $ADMIN_API_KEY" localhost:3000/api/v1/admin/orgs          # list
 curl -H "Authorization: Bearer $ADMIN_API_KEY" localhost:3000/api/v1/admin/orgs/$ORG_ID  # detail
@@ -329,17 +329,65 @@ curl -X POST -H "Authorization: Bearer $ADMIN_API_KEY" localhost:3000/api/v1/adm
 The embedding product then uses the returned workspace key for everything else:
 mint a connect link for the end user, list mailboxes, send, and pull stats.
 
-Two more admin routes move mailboxes between workspaces (for a product that
-connects a mailbox once and assigns it to a tenant later):
+More admin routes share or move mailboxes between workspaces (for a product
+that connects a mailbox once and assigns it to a tenant later):
 
 ```bash
-# every mailbox on the instance, with its workspace
+# every mailbox on the instance, with its workspace and who it is shared with
 curl -H "Authorization: Bearer $ADMIN_API_KEY" localhost:3000/api/v1/admin/accounts
+# → {"accounts":[{"id":"…","email":"…","provider":"google","status":"active","lastError":null,
+#                 "createdAt":…,"orgId":"…","orgName":"…","sharedWith":["<orgId>"]}]}
+
+# share one with a workspace without moving it (idempotent; sharing with the
+# owner is a no-op; 404 = unknown workspace or mailbox)
+curl -X POST -H "Authorization: Bearer $ADMIN_API_KEY" \
+  localhost:3000/api/v1/admin/orgs/$ORG_ID/accounts/$ACCOUNT_ID/share
+# → {"ok":true,"changed":true,"accountId":"…","orgId":"…","ownerOrgId":"…","sharedWith":["…"]}
+# stop sharing (idempotent; the workspace's webhooks pinned to it are dropped)
+curl -X DELETE -H "Authorization: Bearer $ADMIN_API_KEY" \
+  localhost:3000/api/v1/admin/orgs/$ORG_ID/accounts/$ACCOUNT_ID/share
+
 # move one into a workspace: tokens, credentials and history follow the
-# account; the old workspace's webhooks pinned to it are dropped
+# account; the old workspace's webhooks pinned to it are dropped, and a share
+# with the target workspace is removed (it owns the mailbox now)
 curl -X POST -H "Authorization: Bearer $ADMIN_API_KEY" -H "Content-Type: application/json" \
   -d '{"accountId":"…"}' localhost:3000/api/v1/admin/orgs/$ORG_ID/accounts/adopt
 ```
+
+**Shared mailboxes.** A mailbox keeps one owner and can be shared with any
+number of other workspaces. With its own key, a workspace it is shared with
+sees it in `GET /accounts` (marked `"shared":true,"ownerOrgId":"…"`; owned
+mailboxes carry `"shared":false`) and in `GET /warmup` (`"shared":true`), and
+may:
+
+- read it: `GET /accounts/:id`, folders, messages, threads, attachments, the
+  send log and send jobs, warmup status, warmup messages and daily series;
+- send through it: `POST /accounts/:id/messages` and `.../forward`;
+- receive its webhooks (its org-wide ones and ones pinned to the mailbox) and
+  pin new webhooks to it;
+- keep its own tags that start with `bz:` or `bzl:`: `PATCH /accounts/:id
+  {"tags":[…]}` sets the sharee's share-prefixed tags to exactly those in the
+  list and ignores the rest, so sending back the full list read from `GET`
+  with one tag added or removed does the right thing. These tags belong to
+  the sharee alone: they are stored with the share (and go when it is
+  unshared), the owner never sees them, its own tag edits and connect-link
+  claims (`claimPrefix`) are unaffected by them, and they do not count
+  towards the owner's 25. A sharee sees the owner's tags minus the owner's
+  `bz:`/`bzl:` ones, plus its own; `?tag=` and the `tags` in its v2 webhook
+  bodies use that same view.
+
+Everything else stays with the owner. Per-mailbox calls answer `403` to a
+sharee: pausing and resuming (`status`), names, `DELETE`, warmup control
+(`PUT /accounts/:id/warmup`, `.../warmup/start|pause|resume|stop`) and
+per-mailbox stats. Workspace-wide surfaces (the CSV export with SMTP
+credentials, `/stats`, `/bounces`, bulk warmup, the dashboard) cover owned
+mailboxes only, and a sharee's connect links cannot reconnect it (they answer
+`other_workspace`; reconnecting happens in the owner's workspace). The MCP
+tools follow the same split. Deleting the mailbox removes its shares. A
+mailbox's events go to the webhooks of its owner and of every sharee, so a
+receiver that should only act on its own traffic filters on its own tags or
+its own send job ids. A suspended sharee cannot send through a shared
+mailbox.
 
 ### Partner SSO (superadmin handoff)
 
@@ -525,7 +573,7 @@ curl -X PUT -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" 
 
 MCP exposes the same as `get_warmup_status`, `list_warmup_messages`, `set_warmup` and `bulk_warmup`; webhooks can opt into `warmup.*` events (spam detected, rescued, throttled, paused, resumed).
 
-Engine settings (env): `WARMUP_ENABLED` (kill switch, default on), `WARMUP_MAX_DAILY_PER_ACCOUNT` (50), `WARMUP_MIN_POOL_SIZE` (2), `WARMUP_LLM_*`, `WARMUP_LLM_DAILY_CALL_BUDGET` (200), `WARMUP_SCRIPT_POOL_MIN` (60/language), `WARMUP_SCRIPT_REUSE_PERCENT` (66: share of conversations that reuse an existing script with its rotating words re-rolled, rather than a fresh one) and `WARMUP_SCRIPT_MAX_USES` (40), `WARMUP_SPAM_SWEEP_SECONDS` (600), `WARMUP_ARRIVAL_TIMEOUT_HOURS` (6), `WARMUP_TASK_GRACE_MINUTES` (45), and in SaaS mode `PLAN_FREE_WARMUP_DAILY` / `PLAN_PRO_WARMUP_DAILY` (warmup does not consume the plan's real send quota).
+Engine settings (env): `WARMUP_ENABLED` (kill switch, default on), `WARMUP_MAX_DAILY_PER_ACCOUNT` (50), `WARMUP_MIN_POOL_SIZE` (2), `WARMUP_LLM_*`, `WARMUP_LLM_DAILY_CALL_BUDGET` (200), `WARMUP_SCRIPT_POOL_MIN` (60/language), `WARMUP_SCRIPT_REUSE_PERCENT` (66: share of conversations that reuse an existing script with its rotating words re-rolled, rather than a fresh one) and `WARMUP_SCRIPT_MAX_USES` (40), `WARMUP_SPAM_SWEEP_SECONDS` (600), `WARMUP_ARRIVAL_TIMEOUT_HOURS` (6) and `WARMUP_TASK_GRACE_MINUTES` (45).
 
 Notes: the pool is **instance-wide by default** — in SaaS mode that means mailboxes from different workspaces exchange mail (the proxy hides it, the human owner sees it in Gmail/Outlook until cleanup runs); a workspace can restrict itself to its own mailboxes with `poolScope: "org"`, which is symmetric. A mailbox connected without mailbox-write access still sends and replies but cannot mark read, star or rescue; reconnect it to grant the scope. A real person replying on a warmup thread closes the thread and their message stays visible. The daily health mail reports auto-pauses, throttling, a too-small pool, stalled mailboxes, missing mail and content-API failures.
 
@@ -543,7 +591,7 @@ To deploy without downtime, put the mail ports behind a TCP proxy that stays up 
 - **Exposure**: everything binds to `127.0.0.1` by default. To expose, set `HTTP_BIND`/`SMTP_BIND` to `0.0.0.0` and put the HTTP side behind a TLS reverse proxy (Caddy/nginx); set `BASE_URL` to the public https URL (it is also the OAuth redirect base).
 - **Account health**: if a refresh token is revoked, the account flips to `auth_error`, queued mail is held (not failed), and the UI shows a reconnect link. Sending resumes automatically after reconnecting.
 - **Transaction log**: every operation — SMTP/IMAP logins, submissions, each delivery attempt, warmup moves, flag syncs, poll runs, webhook deliveries, token refreshes — is recorded with pass/fail in the **Activity** page (`/ui/activity`, filterable by status/category, with a failures-last-24h counter) and via `GET /api/v1/activity?status=failed…`. Failures also go to the structured process log. Retention: `ACTIVITY_RETENTION_DAYS` (default 30).
-- **Daily health check**: once a day (`HEALTH_REPORT_HOUR`, default 07:00 UTC) the instance sweeps everything that can fail silently and emails what it finds. Each connected mailbox gets a live probe — token refresh plus a real API call proving the mailbox still exists and is licensed — and the check also covers failed and stuck send jobs, inbound polling that has stalled or errored, failed webhook deliveries, plan quotas, TLS certificate expiry, and free space on the data volume. The report is sent through the proxy from the workspace's own healthiest mailbox to `HEALTH_REPORT_TO` (or the workspace owners), **only when something is wrong** unless `HEALTH_REPORT_ALWAYS=true`. Every run is recorded in the Activity page whether or not mail goes out, so a quiet day is verifiable rather than assumed. Run it on demand with `npm run health-check` (add `--send` to actually mail it); it exits non-zero when anything critical is found, so it doubles as a monitoring probe.
+- **Daily health check**: once a day (`HEALTH_REPORT_HOUR`, default 07:00 UTC) the instance sweeps everything that can fail silently and emails what it finds. Each connected mailbox gets a live probe — token refresh plus a real API call proving the mailbox still exists and is licensed — and the check also covers failed and stuck send jobs, inbound polling that has stalled or errored, failed webhook deliveries, TLS certificate expiry, and free space on the data volume. The report is sent through the proxy from the workspace's own healthiest mailbox to `HEALTH_REPORT_TO` (or the workspace owners), **only when something is wrong** unless `HEALTH_REPORT_ALWAYS=true`. Every run is recorded in the Activity page whether or not mail goes out, so a quiet day is verifiable rather than assumed. Run it on demand with `npm run health-check` (add `--send` to actually mail it); it exits non-zero when anything critical is found, so it doubles as a monitoring probe.
 - **Data**: everything lives in `DATA_DIR` (default `./data`) — SQLite DB, raw `.eml` spool, TLS certs. Back that directory up.
 - **Spool retention**: the raw `.eml` of a message is only stored while it matters — as the queue payload before delivery, then for `SENT_RAW_RETENTION_HOURS` (default 24) after a successful send, after which it is deleted. The canonical sent copy lives in the provider's Sent folder (re-findable via `providerMessageId` for Gmail or the `messageId` header for Microsoft, both exposed in the send log). Failed/queued mail is never cleaned up — it's the only copy.
 
@@ -564,12 +612,12 @@ Notes: SMTP/IMAP STARTTLS uses an auto-generated self-signed cert by default; if
 
 ## SaaS mode (multi-tenant)
 
-Everything above describes the default **self-hosted** mode: one workspace, `ADMIN_PASSWORD` login, no limits. Setting `SAAS_MODE=true` turns the same instance into a multi-tenant service:
+Everything above describes the default **self-hosted** mode: one workspace, `ADMIN_PASSWORD` login. Setting `SAAS_MODE=true` turns the same instance into a multi-tenant service:
 
-- **Workspaces**: public signup (`/ui/signup`, email + scrypt-hashed password) creates an isolated org. Accounts, API keys, webhooks, SMTP/IMAP credentials, send logs, and CSV exports are all scoped per org; cross-tenant ids read as 404.
+- **Workspaces**: public signup (`/ui/signup`, email + scrypt-hashed password) creates an isolated org. Accounts, API keys, webhooks, SMTP/IMAP credentials, send logs, and CSV exports are all scoped per org; cross-tenant ids read as 404, except mailboxes shared with the workspace (see Provisioning API).
 - **Google SSO**: with `GOOGLE_CLIENT_ID/SECRET` set, login and signup pages show **Continue with Google** — register the extra redirect URI `{BASE_URL}/auth/sso/google/callback` in your Google OAuth client. New Google sign-ins get their own workspace automatically (identity scopes only; unrelated to mailbox connects).
 - **Connect links** embed the workspace, so onboarding automation works per tenant.
-- **Quotas**: plans (`free`/`pro`) limit connected accounts and sends per 24h (`PLAN_*` env vars). Hitting a limit returns API `429` / SMTP `452` (temporary, client retries later) / a UI notice — never lost mail. To move a workspace between plans without Stripe (e.g. granting yourself pro on your own instance): `npm run set-plan -- --list` to see every workspace, then `npm run set-plan -- --email owner@example.com --plan pro`. On a Docker host, `docker exec -it <container> npm run set-plan -- --list`.
+- **No workspace limits**: a workspace may connect any number of mailboxes and send as much as it likes; what one mailbox sends is still paced per mailbox (warmup ramp, provider rate limits). Plans (`free`/`pro`) set no limits either: the warmup cap (`WARMUP_MAX_DAILY_PER_ACCOUNT`) is the same for every workspace. A mailbox shared with another workspace (admin `POST /admin/orgs/:org/accounts/:id/share`) can be sent from there too; a suspended sharee cannot send through it. A suspended workspace cannot connect or send: API `429` / SMTP `452` (temporary, client retries later) / a UI notice — never lost mail. To move a workspace between plans without Stripe (e.g. granting yourself pro on your own instance): `npm run set-plan -- --list` to see every workspace, then `npm run set-plan -- --email owner@example.com --plan pro`. On a Docker host, `docker exec -it <container> npm run set-plan -- --list`.
 - **Billing** (optional): set `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, and `STRIPE_PRICE_PRO` to enable Stripe Checkout upgrades and the customer portal. Point a Stripe webhook at `/billing/stripe/webhook` (events: `checkout.session.completed`, `customer.subscription.deleted`). No Stripe SDK — plain REST with signature verification. **Shared Stripe accounts are safe**: checkout sessions and subscriptions are stamped with `metadata.app=outreachemailmcp`, and the webhook acknowledges-but-ignores any event object without that marker, so other apps' events on the same account can never touch workspace plans.
 
 Operational notes for running it as a service: put the HTTP side behind TLS (Caddy/nginx), provide real certs for SMTP/IMAP STARTTLS via `SMTP_TLS_CERT`/`SMTP_TLS_KEY`, and note that offering Gmail's `gmail.readonly` scope in a public OAuth app requires Google's app verification plus an annual CASA security assessment. Single-node SQLite comfortably serves hundreds of workspaces; beyond that, the growth path is Postgres + per-tenant sharding.

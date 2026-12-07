@@ -86,7 +86,7 @@ export function registerReadRoutes(app: FastifyInstance) {
     '/accounts/:accountId/folders',
     async (req, reply) => {
       if (!requireScope(req, reply, 'read')) return;
-      const account = loadAccount(req.params.accountId, req);
+      const account = loadAccount(req.params.accountId, req, 'use');
       if (!account) return reply.code(404).send({ error: 'Unknown account' });
       return providerFor(account.provider).listFolders(account.id);
     },
@@ -96,7 +96,7 @@ export function registerReadRoutes(app: FastifyInstance) {
     '/accounts/:accountId/messages',
     async (req, reply) => {
       if (!requireScope(req, reply, 'read')) return;
-      const account = loadAccount(req.params.accountId, req);
+      const account = loadAccount(req.params.accountId, req, 'use');
       if (!account) return reply.code(404).send({ error: 'Unknown account' });
       const query = listQuery.parse(req.query);
       return listMessagesFiltered(
@@ -114,7 +114,7 @@ export function registerReadRoutes(app: FastifyInstance) {
     '/accounts/:accountId/messages/by-rfc-id',
     async (req, reply) => {
       if (!requireScope(req, reply, 'read')) return;
-      const account = loadAccount(req.params.accountId, req);
+      const account = loadAccount(req.params.accountId, req, 'use');
       if (!account) return reply.code(404).send({ error: 'Unknown account' });
       const rfcId = req.query.messageId?.trim();
       if (!rfcId) return reply.code(400).send({ error: 'messageId query parameter is required' });
@@ -129,7 +129,7 @@ export function registerReadRoutes(app: FastifyInstance) {
     Querystring: { format?: string };
   }>('/accounts/:accountId/messages/:messageId', async (req, reply) => {
       if (!requireScope(req, reply, 'read')) return;
-    const account = loadAccount(req.params.accountId, req);
+    const account = loadAccount(req.params.accountId, req, 'use');
     if (!account) return reply.code(404).send({ error: 'Unknown account' });
     if (req.query.format === 'raw') {
       const raw = await providerFor(account.provider).getMessageRaw(
@@ -145,7 +145,7 @@ export function registerReadRoutes(app: FastifyInstance) {
     '/accounts/:accountId/messages/:messageId/attachments/:attachmentId',
     async (req, reply) => {
       if (!requireScope(req, reply, 'read')) return;
-      const account = loadAccount(req.params.accountId, req);
+      const account = loadAccount(req.params.accountId, req, 'use');
       if (!account) return reply.code(404).send({ error: 'Unknown account' });
       const raw = await providerFor(account.provider).getMessageRaw(
         account.id,

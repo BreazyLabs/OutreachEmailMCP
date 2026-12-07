@@ -15,6 +15,11 @@
  *                                          user to attach Gmail/Outlook
  *   3. POST /api/v1/webhooks             → subscribe to delivery outcomes
  *   4. GET  /api/v1/stats                → pull rollups whenever needed
+ *
+ * A mailbox connected in another workspace is shared into the product's
+ * workspace with POST /api/v1/admin/orgs/:orgId/accounts/:accountId/share
+ * (it stays where it is; see accounts/shares.ts for what a sharee may do),
+ * or moved there for good with .../accounts/adopt.
  */
 
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
@@ -25,11 +30,12 @@ import { eq } from 'drizzle-orm';
 import { db, sqlite, schema } from '../db/index.js';
 import { config } from '../config.js';
 import { generateApiKey } from '../crypto/credentials.js';
-import { createOrgWithOwner, getOrg, planLimits } from '../tenancy/orgs.js';
+import { createOrgWithOwner, getOrg } from '../tenancy/orgs.js';
 import { ALL_SCOPES } from './plugin.js';
 import { logger } from '../logger.js';
-import { QuotaError } from '../tenancy/orgs.js';
+import { OrgSuspendedError } from '../tenancy/orgs.js';
 import { adoptAccount, AdoptError, listAllAccounts } from '../accounts/adopt.js';
+import { shareAccount, ShareError, sharedOrgIds, unshareAccount } from '../accounts/shares.js';
 import { publicAccount } from './accounts.js';
 
 /** Timing-safe compare so the admin key can't be probed byte by byte. */
@@ -91,7 +97,6 @@ function mintKey(orgId: string, name: string): { key: string; id: string } {
 function describeOrg(orgId: string) {
   const org = getOrg(orgId);
   if (!org) return undefined;
-  const limits = planLimits(org);
   const accounts = sqlite
     .prepare(
       `SELECT id, email, provider, status, last_error AS lastError, created_at AS createdAt
@@ -104,11 +109,18 @@ function describeOrg(orgId: string) {
     plan: org.plan,
     status: org.status,
     createdAt: new Date(org.createdAt).toISOString(),
-    limits: {
-      maxAccounts: Number.isFinite(limits.maxAccounts) ? limits.maxAccounts : null,
-      dailySends: Number.isFinite(limits.dailySends) ? limits.dailySends : null,
-    },
     accounts,
+  };
+}
+
+function shareResult(account: typeof schema.accounts.$inferSelect, orgId: string, changed: boolean) {
+  return {
+    ok: true,
+    changed,
+    accountId: account.id,
+    orgId,
+    ownerOrgId: account.orgId,
+    sharedWith: sharedOrgIds(account.id),
   };
 }
 
@@ -180,8 +192,9 @@ export function registerProvisioningRoutes(app: FastifyInstance) {
     return reply.code(201).send({ apiKeyId: id, apiKey: key, scopes: ALL_SCOPES });
   });
 
-  // Every mailbox on the instance, with its workspace — for a product that
-  // needs to pick one to move (below).
+  // Every mailbox on the instance, with its workspace and the workspaces it
+  // is shared with (`sharedWith`) — for a product that needs to pick one to
+  // share or move (below).
   app.get('/admin/accounts', async (req, reply) => {
     if (!requireAdmin(req, reply)) return;
     return reply.send({ accounts: listAllAccounts() });
@@ -199,10 +212,43 @@ export function registerProvisioningRoutes(app: FastifyInstance) {
       return reply.send({ account: publicAccount(account), fromOrgId });
     } catch (err) {
       if (err instanceof AdoptError) return reply.code(err.status).send({ error: err.message });
-      if (err instanceof QuotaError) return reply.code(429).send({ error: err.message });
+      if (err instanceof OrgSuspendedError) return reply.code(429).send({ error: err.message });
       throw err;
     }
   });
+
+  // Share a mailbox with a workspace without moving it: the workspace can
+  // then read it, send through it, get its webhooks and edit its
+  // share-prefixed tags with its own key. Idempotent; sharing with the owner
+  // is a no-op.
+  app.post<{ Params: { orgId: string; accountId: string } }>(
+    '/admin/orgs/:orgId/accounts/:accountId/share',
+    async (req, reply) => {
+      if (!requireAdmin(req, reply)) return;
+      try {
+        const { account, changed } = shareAccount(req.params.orgId, req.params.accountId);
+        return reply.send(shareResult(account, req.params.orgId, changed));
+      } catch (err) {
+        if (err instanceof ShareError) return reply.code(err.status).send({ error: err.message });
+        throw err;
+      }
+    },
+  );
+
+  // Stop sharing (idempotent). Webhooks the workspace pinned to the mailbox go too.
+  app.delete<{ Params: { orgId: string; accountId: string } }>(
+    '/admin/orgs/:orgId/accounts/:accountId/share',
+    async (req, reply) => {
+      if (!requireAdmin(req, reply)) return;
+      try {
+        const { account, changed } = unshareAccount(req.params.orgId, req.params.accountId);
+        return reply.send(shareResult(account, req.params.orgId, changed));
+      } catch (err) {
+        if (err instanceof ShareError) return reply.code(err.status).send({ error: err.message });
+        throw err;
+      }
+    },
+  );
 
   app.delete<{ Params: { orgId: string; keyId: string } }>(
     '/admin/orgs/:orgId/api-keys/:keyId',

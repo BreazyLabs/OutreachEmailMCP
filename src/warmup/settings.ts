@@ -201,15 +201,14 @@ export interface ResolvedWarmupSettings {
   settings: WarmupSettings;
   /** Which layer each field's value came from. */
   sources: Record<keyof WarmupSettings, SettingsLayer>;
-  /** Plan/instance ceiling on dailyLimit that was applied. */
+  /** Instance ceiling on dailyLimit that was applied. */
   dailyCap: number;
 }
 
-export function planWarmupCap(org: Pick<Org, 'plan'>): number {
-  const instanceCap = config.WARMUP_MAX_DAILY_PER_ACCOUNT;
-  if (!config.SAAS_MODE) return instanceCap;
-  const planCap = org.plan === 'pro' ? config.PLAN_PRO_WARMUP_DAILY : config.PLAN_FREE_WARMUP_DAILY;
-  return Math.min(instanceCap, planCap);
+// Per-mailbox deliverability ceiling; the same for every workspace (no plan
+// limits).
+export function warmupDailyCap(): number {
+  return config.WARMUP_MAX_DAILY_PER_ACCOUNT;
 }
 
 export function resolveWarmupSettings(
@@ -232,7 +231,7 @@ export function resolveWarmupSettings(
     }
   }
   const resolved = settings as WarmupSettings;
-  const dailyCap = planWarmupCap(org);
+  const dailyCap = warmupDailyCap();
   if (resolved.dailyLimit > dailyCap) {
     resolved.dailyLimit = dailyCap;
     sources.dailyLimit = 'cap';

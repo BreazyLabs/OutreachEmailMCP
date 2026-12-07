@@ -11,6 +11,7 @@ import { logger } from '../logger.js';
 import { backoffMs } from '../queue/sendQueue.js';
 import { logActivity } from '../observability/activity.js';
 import { parseTags } from '../accounts/tags.js';
+import { sharedOrgIds, tagsFor } from '../accounts/shares.js';
 import type { Account, WebhookDelivery } from '../db/schema.js';
 
 const MAX_DELIVERY_ATTEMPTS = 6;
@@ -201,28 +202,34 @@ export async function isPrivateWebhookTarget(url: string): Promise<boolean> {
   }
 }
 
+// The owner's webhooks and those of every workspace the mailbox is shared
+// with, org-wide or pinned to it.
 function subscribedHooks(orgId: string, accountId: string, event: string, version?: 1 | 2) {
+  const orgs = new Set([orgId, ...sharedOrgIds(accountId)]);
   return db
     .select()
     .from(schema.webhooks)
     .where(eq(schema.webhooks.active, 1))
     .all()
-    .filter((w) => w.orgId === orgId)
+    .filter((w) => orgs.has(w.orgId))
     .filter((w) => w.accountId === null || w.accountId === accountId)
     .filter((w) => (JSON.parse(w.events) as string[]).includes(event))
     .filter((w) => version === undefined || w.payloadVersion === version);
 }
 
-/** Whether any active webhook of the org would receive this event for this
- *  account (optionally: at this payload version). Lets callers skip work
- *  that only feeds a webhook — the Sent-folder poll, the v2 thread lookup. */
+/** Whether any active webhook of the org, or of a workspace the account is
+ *  shared with, would receive this event for this account (optionally: at
+ *  this payload version). Lets callers skip work that only feeds a webhook —
+ *  the Sent-folder poll, the v2 thread lookup. */
 export function hasSubscriber(orgId: string, accountId: string, event: string, version?: 1 | 2): boolean {
   return subscribedHooks(orgId, accountId, event, version).length > 0;
 }
 
 /** The serialised body one delivery carries. v2 bodies get the delivery id
  *  (stable across retries) and the creation time; events with no dedicated
- *  v2 shape (warmup) are the v1 shape plus those two and the account tags. */
+ *  v2 shape (warmup) are the v1 shape plus those two and the account tags.
+ *  `tags` are the receiving workspace's view of the account's tags and
+ *  replace those in `v2` (a sharee has its own, accounts/shares.ts). */
 export function deliveryBody(
   version: number,
   deliveryId: string,
@@ -232,11 +239,14 @@ export function deliveryBody(
   tags: string[],
 ): string {
   if (version !== 2) return JSON.stringify(payload);
-  const { event, ...rest } = v2 ?? { ...payload, account: { ...payload.account, tags } };
+  const { event, ...rest } = v2
+    ? { ...v2, account: { ...v2.account, tags } }
+    : { ...payload, account: { ...payload.account, tags } };
   return JSON.stringify({ id: deliveryId, event, createdAt: new Date(createdAt).toISOString(), ...rest });
 }
 
-// Fan an event out to every matching webhook (scoped to the account's org)
+// Fan an event out to every matching webhook (the account's org and the
+// workspaces it is shared with)
 // as a persisted delivery row. `v2` is the richer body v2 webhooks receive;
 // v1 webhooks keep the original `payload` (and never get v2-only events).
 export function dispatchEvent(payload: WebhookPayload, orgId: string, v2?: WebhookBodyV2): number {
@@ -244,10 +254,17 @@ export function dispatchEvent(payload: WebhookPayload, orgId: string, v2?: Webho
     (w) => w.payloadVersion === 2 || !(V2_ONLY_EVENTS as readonly string[]).includes(payload.event),
   );
   if (hooks.length === 0) return 0;
-  const tags = hooks.some((w) => w.payloadVersion === 2) ? accountTags(payload.account.id) : [];
+  const account = hooks.some((w) => w.payloadVersion === 2) ? accountRow(payload.account.id) : undefined;
+  const tagsByOrg = new Map<string, string[]>();
+  const tagsOf = (hookOrgId: string): string[] => {
+    if (!account) return [];
+    if (!tagsByOrg.has(hookOrgId)) tagsByOrg.set(hookOrgId, tagsFor(account, hookOrgId));
+    return tagsByOrg.get(hookOrgId)!;
+  };
   const now = Date.now();
   for (const hook of hooks) {
     const id = nanoid();
+    const tags = hook.payloadVersion === 2 ? tagsOf(hook.orgId) : [];
     db.insert(schema.webhookDeliveries)
       .values({
         id,
@@ -264,13 +281,12 @@ export function dispatchEvent(payload: WebhookPayload, orgId: string, v2?: Webho
   return hooks.length;
 }
 
-function accountTags(accountId: string): string[] {
-  const row = db
-    .select({ tagsJson: schema.accounts.tagsJson })
+function accountRow(accountId: string) {
+  return db
+    .select({ id: schema.accounts.id, orgId: schema.accounts.orgId, tagsJson: schema.accounts.tagsJson })
     .from(schema.accounts)
     .where(eq(schema.accounts.id, accountId))
     .get();
-  return parseTags(row?.tagsJson);
 }
 
 /** The v2 account block for a payload. */

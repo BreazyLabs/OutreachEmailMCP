@@ -41,7 +41,7 @@ export function registerSendLogRoutes(app: FastifyInstance) {
     '/accounts/:accountId/send-jobs',
     async (req, reply) => {
       if (!requireScope(req, reply, 'read')) return;
-      const account = loadAccount(req.params.accountId, req);
+      const account = loadAccount(req.params.accountId, req, 'use');
       if (!account) return reply.code(404).send({ error: 'Unknown account' });
       // Look one job up by the caller's Message-ID (same normalisation and
       // 7-day window as submit-time dedup), so a caller whose submit timed out
@@ -73,6 +73,7 @@ export function registerSendLogRoutes(app: FastifyInstance) {
     '/accounts/:accountId/send-jobs/:jobId',
     async (req, reply) => {
       if (!requireScope(req, reply, 'read')) return;
+      if (!loadAccount(req.params.accountId, req, 'use')) return reply.code(404).send({ error: 'Unknown job' });
       const job = db
         .select()
         .from(schema.sendJobs)

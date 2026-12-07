@@ -147,16 +147,13 @@ const envSchema = z.object({
   // A send task due longer ago than this when the engine gets to it is
   // skipped rather than executed late (never burst after downtime).
   WARMUP_TASK_GRACE_MINUTES: z.coerce.number().int().min(1).default(45),
-  // SaaS-mode per-mailbox daily warmup caps by plan.
-  PLAN_FREE_WARMUP_DAILY: z.coerce.number().int().min(0).default(10),
-  PLAN_PRO_WARMUP_DAILY: z.coerce.number().int().min(0).default(50),
 
   // How long transaction/audit log rows are kept
   ACTIVITY_RETENTION_DAYS: z.coerce.number().int().min(1).default(30),
   LOG_LEVEL: z.string().default('info'),
   DATA_DIR: z.string().default('./data'),
 
-  // --- SaaS mode (multi-tenant with signup + quotas; off = self-hosted) ---
+  // --- SaaS mode (multi-tenant with signup + billing; off = self-hosted) ---
   SAAS_MODE: boolFromEnv,
   STRIPE_SECRET_KEY: z
     .string()
@@ -177,12 +174,6 @@ const envSchema = z.object({
       message:
         'STRIPE_PRICE_PRO must be a Stripe Price ID (price_…) — create a recurring price in Product catalog and copy its API ID, not the numeric amount',
     }),
-  // Plan quotas; 0 = unlimited. The pro plan is unlimited by default —
-  // a workspace that pays should never hit a mailbox ceiling.
-  PLAN_FREE_MAX_ACCOUNTS: z.coerce.number().int().min(0).default(2),
-  PLAN_FREE_DAILY_SENDS: z.coerce.number().int().min(0).default(100),
-  PLAN_PRO_MAX_ACCOUNTS: z.coerce.number().int().min(0).default(0),
-  PLAN_PRO_DAILY_SENDS: z.coerce.number().int().min(0).default(0),
 });
 
 function loadDotEnv() {

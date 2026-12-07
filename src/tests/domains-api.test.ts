@@ -4,7 +4,6 @@ process.env.MASTER_KEY = Buffer.alloc(32, 13).toString('base64');
 process.env.DATA_DIR = './data-test/domains-api';
 process.env.BASE_URL = 'http://localhost:3000';
 process.env.SAAS_MODE = 'true';
-process.env.PLAN_FREE_MAX_ACCOUNTS = '1';
 
 const xml = (inner: string, status = 'OK') =>
   `<?xml version="1.0" encoding="utf-8"?><ApiResponse Status="${status}" xmlns="http://api.namecheap.com/xml.response"><Errors>${status === 'OK' ? '' : '<Error Number="2030280">nope</Error>'}</Errors><CommandResponse>${inner}</CommandResponse><Server>PHX01</Server></ApiResponse>`;
@@ -92,10 +91,10 @@ describe('shared integrations', () => {
 });
 
 describe('account adoption', () => {
-  it('moves a mailbox between workspaces, respects the target quota, and drops the old workspace\'s account-pinned webhooks', async () => {
+  it('moves a mailbox between workspaces with no target limit and drops the old workspace\'s account-pinned webhooks', async () => {
     const { runMigrations, db, schema } = await import('../db/index.js');
     runMigrations();
-    const { createOrgWithOwner, QuotaError } = await import('../tenancy/orgs.js');
+    const { createOrgWithOwner, OrgSuspendedError } = await import('../tenancy/orgs.js');
     const { adoptAccount, listAllAccounts, AdoptError } = await import('../accounts/adopt.js');
     const { encryptSecret } = await import('../crypto/secrets.js');
     const { eq } = await import('drizzle-orm');
@@ -115,11 +114,17 @@ describe('account adoption', () => {
     // Idempotent: adopting into the workspace it is already in is a no-op.
     expect(adoptAccount(to, 'acc_move').fromOrgId).toBe(to);
 
-    // The target is on the free plan with a 1-account cap: a second adoption is refused.
+    // No workspace mailbox cap: a second adoption goes through.
     db.insert(schema.accounts).values({ id: 'acc_two', orgId: from, provider: 'microsoft', email: 'two@adopt.test', displayName: null, status: 'active', createdAt: now, updatedAt: now }).run();
-    expect(() => adoptAccount(to, 'acc_two')).toThrow(QuotaError);
-    expect(db.select().from(schema.accounts).where(eq(schema.accounts.id, 'acc_two')).get()?.orgId).toBe(from);
-    expect(() => adoptAccount('org_nope', 'acc_two')).toThrow(AdoptError);
+    expect(adoptAccount(to, 'acc_two').account.orgId).toBe(to);
+    // A suspended target refuses it.
+    db.insert(schema.accounts).values({ id: 'acc_three', orgId: from, provider: 'microsoft', email: 'three@adopt.test', displayName: null, status: 'active', createdAt: now, updatedAt: now }).run();
+    db.update(schema.orgs).set({ status: 'suspended' }).where(eq(schema.orgs.id, to)).run();
+    expect(() => adoptAccount(to, 'acc_three')).toThrow(OrgSuspendedError);
+    expect(db.select().from(schema.accounts).where(eq(schema.accounts.id, 'acc_three')).get()?.orgId).toBe(from);
+    db.update(schema.orgs).set({ status: 'active' }).where(eq(schema.orgs.id, to)).run();
+    db.insert(schema.accounts).values({ id: 'acc_four', orgId: from, provider: 'google', email: 'four@adopt.test', displayName: null, status: 'active', createdAt: now, updatedAt: now }).run();
+    expect(() => adoptAccount('org_nope', 'acc_four')).toThrow(AdoptError);
     expect(() => adoptAccount(from, 'acc_nope')).toThrow(AdoptError);
   });
 });
@@ -148,13 +153,12 @@ describe('explicit Message-IDs on API sends', () => {
 });
 
 describe('move a mailbox between workspaces (adoptAccount)', () => {
-  it('moves the account and its dependents, enforces the target plan, and drops old-workspace webhooks', async () => {
+  it('moves the account and its dependents, with no target cap, and drops old-workspace webhooks', async () => {
     process.env.SAAS_MODE = 'false';
     const { runMigrations, db, schema } = await import('../db/index.js');
     runMigrations();
     const { createOrgWithOwner } = await import('../tenancy/orgs.js');
     const { adoptAccount, AdoptError, listAllAccounts } = await import('../accounts/adopt.js');
-    const { QuotaError } = await import('../tenancy/orgs.js');
     const a = createOrgWithOwner({ orgName: 'Src', email: 'src@mv.test', password: 'pw-pw-pw-pw-1' }).orgId;
     const b = createOrgWithOwner({ orgName: 'Dst', email: 'dst@mv.test', password: 'pw-pw-pw-pw-1' }).orgId;
     const now = Date.now();
@@ -179,9 +183,9 @@ describe('move a mailbox between workspaces (adoptAccount)', () => {
     expect(() => adoptAccount('no-org', 'mv1')).toThrow(AdoptError);
     // same workspace is a no-op, not an error
     expect(adoptAccount(b, 'mv1').fromOrgId).toBe(b);
-    // free plan cap (2) on the target is enforced
+    // no mailbox cap on the target
     db.insert(schema.accounts).values({ id: 'mv2', orgId: a, provider: 'google', email: 'y@mv.test', displayName: null, status: 'active', createdAt: now, updatedAt: now }).run();
     db.insert(schema.accounts).values({ id: 'mv3', orgId: b, provider: 'google', email: 'z@mv.test', displayName: null, status: 'active', createdAt: now, updatedAt: now }).run();
-    expect(() => adoptAccount(b, 'mv2')).toThrow(QuotaError);
+    expect(adoptAccount(b, 'mv2').account.orgId).toBe(b);
   });
 });

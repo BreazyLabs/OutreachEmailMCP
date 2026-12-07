@@ -12,7 +12,6 @@ export type OutcomeCode =
   | 'no_refresh_token'
   | 'no_mailbox'
   | 'other_workspace'
-  | 'quota'
   | 'suspended'
   | 'link_malformed'
   | 'link_expired'
@@ -43,7 +42,6 @@ const OUTCOMES = new Set<OutcomeCode>([
   'no_refresh_token',
   'no_mailbox',
   'other_workspace',
-  'quota',
   'suspended',
   'link_malformed',
   'link_expired',
@@ -56,8 +54,8 @@ const OUTCOMES = new Set<OutcomeCode>([
 
 export interface OutcomeContext {
   email?: string | null;
-  // Extra specifics the server knows: the quota message, the missing scopes,
-  // the provider's own error text.
+  // Extra specifics the server knows: the suspension message, the missing
+  // scopes, the provider's own error text.
   detail?: string | null;
   provider?: string | null;
 }
@@ -141,15 +139,6 @@ export function describeOutcome(code: OutcomeCode, ctx: OutcomeContext = {}): Co
         detail: `${mailbox(ctx)} is already connected to a different workspace, and a mailbox can only belong to one.`,
         fix: 'Ask an admin to disconnect it there first, or use a different mailbox.',
         canRetry: true,
-      };
-    case 'quota':
-      return {
-        code,
-        tone: 'error',
-        title: 'Workspace mailbox limit reached',
-        detail: ctx.detail ?? 'This workspace cannot hold any more mailboxes on its current plan.',
-        fix: 'Ask an admin to upgrade the plan, or to disconnect a mailbox that is no longer used.',
-        canRetry: false,
       };
     case 'suspended':
       return {

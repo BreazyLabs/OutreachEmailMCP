@@ -1,16 +1,18 @@
 /**
  * REST surface for warmup. Reads need the `read` permission, changes need
- * `accounts`. Everything is scoped to the key's org.
+ * `accounts`. Everything is scoped to the key's org; a mailbox shared with
+ * it can be read, but its warmup is controlled by the owner only.
  */
 
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
-import { eq } from 'drizzle-orm';
+import { eq, inArray } from 'drizzle-orm';
 import { db, schema } from '../db/index.js';
 import { loadAccount, orgOf, requireScope } from '../api/plugin.js';
 import { getOrg } from '../tenancy/orgs.js';
 import { validatePatch, mergePatch, WARMUP_FIELDS, resolveWarmupSettings } from './settings.js';
-import { orgWarmupOverview, accountWarmupDetail, recentWarmupMessages, dailySeries } from './stats.js';
+import { orgWarmupOverview, accountWarmupDetail, recentWarmupMessages, dailySeries, summarizeAccount } from './stats.js';
+import { accountsSharedWith, tagsFor } from '../accounts/shares.js';
 import {
   enableWarmup,
   disableWarmup,
@@ -189,16 +191,40 @@ export function runBulk(
   return { results };
 }
 
+function sharedWarmupSummaries(orgId: string) {
+  const accounts = accountsSharedWith(orgId);
+  if (!accounts.length) return [];
+  const warm = new Map(
+    db
+      .select()
+      .from(schema.warmupAccounts)
+      .where(inArray(schema.warmupAccounts.accountId, accounts.map((a) => a.id)))
+      .all()
+      .map((w) => [w.accountId, w]),
+  );
+  return accounts.flatMap((a) => {
+    const owner = getOrg(a.orgId);
+    return owner ? [{ ...summarizeAccount(a, owner, warm.get(a.id)), tags: tagsFor(a, orgId) }] : [];
+  });
+}
+
 export function registerWarmupRoutes(app: FastifyInstance): void {
   app.get('/warmup', async (req, reply) => {
     if (!requireScope(req, reply, 'read')) return;
     const org = getOrg(orgOf(req));
     if (!org) return reply.code(404).send({ error: 'Unknown organization' });
     const overview = orgWarmupOverview(org);
+    // Mailboxes shared with this workspace are listed after its own, marked
+    // `shared`, with their owner's settings; totals, pool and health stay
+    // about the workspace's own mailboxes.
+    const shared = sharedWarmupSummaries(org.id);
     return {
       ...overview,
       health: orgHealth(overview.accounts),
-      accounts: overview.accounts.map((a) => ({ ...a, health: healthOf(a) })),
+      accounts: [
+        ...overview.accounts.map((a) => ({ ...a, health: healthOf(a) })),
+        ...shared.map((a) => ({ ...a, health: healthOf(a), shared: true })),
+      ],
     };
   });
 
@@ -267,11 +293,12 @@ export function registerWarmupRoutes(app: FastifyInstance): void {
 
   app.get<{ Params: { accountId: string } }>('/accounts/:accountId/warmup', async (req, reply) => {
     if (!requireScope(req, reply, 'read')) return;
-    const account = loadAccount(req.params.accountId, req);
+    const account = loadAccount(req.params.accountId, req, 'use');
     if (!account) return reply.code(404).send({ error: 'Unknown account' });
     const org = getOrg(account.orgId)!;
     const detail = accountWarmupDetail(account, org);
-    return { ...detail, health: healthOf(detail.summary) };
+    // Tags as the requesting workspace sees them (a sharee has its own).
+    return { ...detail, summary: { ...detail.summary, tags: tagsFor(account, orgOf(req)) }, health: healthOf(detail.summary) };
   });
 
   app.put<{ Params: { accountId: string } }>('/accounts/:accountId/warmup', async (req, reply) => {
@@ -308,7 +335,7 @@ export function registerWarmupRoutes(app: FastifyInstance): void {
     '/accounts/:accountId/warmup/messages',
     async (req, reply) => {
       if (!requireScope(req, reply, 'read')) return;
-      const account = loadAccount(req.params.accountId, req);
+      const account = loadAccount(req.params.accountId, req, 'use');
       if (!account) return reply.code(404).send({ error: 'Unknown account' });
       const limit = Math.min(Number(req.query.limit ?? '50') || 50, 500);
       return { messages: recentWarmupMessages(account.id, limit) };
@@ -319,7 +346,7 @@ export function registerWarmupRoutes(app: FastifyInstance): void {
     '/accounts/:accountId/warmup/daily',
     async (req, reply) => {
       if (!requireScope(req, reply, 'read')) return;
-      const account = loadAccount(req.params.accountId, req);
+      const account = loadAccount(req.params.accountId, req, 'use');
       if (!account) return reply.code(404).send({ error: 'Unknown account' });
       const days = Math.min(Number(req.query.days ?? '30') || 30, 365);
       return { daily: dailySeries(account.id, days), state: getWarmupAccount(account.id)?.state ?? 'off' };

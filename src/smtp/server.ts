@@ -3,7 +3,7 @@ import { eq } from 'drizzle-orm';
 import { db, schema } from '../db/index.js';
 import { smtpAdvertisedHost, checkProxyCredential, inactiveMessage } from './credentials.js';
 import { providerFor } from '../providers/index.js';
-import { QuotaError } from '../tenancy/orgs.js';
+import { OrgSuspendedError } from '../tenancy/orgs.js';
 import { enqueueSend, findRecentJobByMessageId } from '../queue/sendQueue.js';
 import { awaitDelivery, type DeliveryOutcome } from '../queue/ack.js';
 import { logActivity } from '../observability/activity.js';
@@ -172,7 +172,7 @@ function buildSmtpServer(implicitTls: boolean): SMTPServer {
             detail: `to=${session.envelope.rcptTo.map((r) => r.address).join(',')}`,
             error: String(err),
           });
-          if (err instanceof QuotaError) {
+          if (err instanceof OrgSuspendedError) {
             return callback(smtpError(err.message, 452));
           }
           logger.error({ err: String(err) }, 'failed to queue smtp message');

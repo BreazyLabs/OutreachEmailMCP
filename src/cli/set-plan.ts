@@ -1,5 +1,7 @@
 // Admin tool for changing a workspace's plan without Stripe — e.g. granting
-// the pro tier to your own workspace on a running instance.
+// the pro tier to your own workspace on a running instance. Plans set no
+// limits (mailboxes, sends and the warmup cap are the same for every plan).
+// Setting a plan also reactivates a suspended workspace.
 //
 // Usage:
 //   npm run set-plan -- --list
@@ -10,7 +12,7 @@
 import { eq } from 'drizzle-orm';
 import { db, schema, runMigrations } from '../db/index.js';
 import { config } from '../config.js';
-import { countAccounts, planLimits } from '../tenancy/orgs.js';
+import { countAccounts, countSendsLast24h } from '../tenancy/orgs.js';
 
 function arg(name: string): string | undefined {
   const i = process.argv.indexOf(`--${name}`);
@@ -25,7 +27,6 @@ const orgArg = arg('org');
 const plan = arg('plan');
 
 function describe(org: typeof schema.orgs.$inferSelect): string {
-  const limits = planLimits(org);
   const owners = db
     .select({ email: schema.users.email })
     .from(schema.users)
@@ -36,7 +37,7 @@ function describe(org: typeof schema.orgs.$inferSelect): string {
   return [
     `  ${org.id}  ${org.name}`,
     `    plan=${org.plan} status=${org.status}`,
-    `    mailboxes=${countAccounts(org.id)}/${limits.maxAccounts} sends/24h=${limits.dailySends}`,
+    `    mailboxes=${countAccounts(org.id)} sends/24h=${countSendsLast24h(org.id)}`,
     `    users=${owners || '(none)'}`,
   ].join('\n');
 }
@@ -45,9 +46,6 @@ if (list || (!email && !orgArg)) {
   const orgs = db.select().from(schema.orgs).all();
   console.log(`Workspaces (SAAS_MODE=${config.SAAS_MODE}):\n`);
   for (const org of orgs) console.log(describe(org) + '\n');
-  if (!config.SAAS_MODE) {
-    console.log('Note: SAAS_MODE is off, so plan limits are not enforced — everything is unlimited.');
-  }
   if (!list) console.log('Pass --email <owner> --plan pro (or --org <id>) to change a plan.');
   process.exit(0);
 }

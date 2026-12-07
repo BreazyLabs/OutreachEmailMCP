@@ -5,7 +5,7 @@ import type Mail from 'nodemailer/lib/mailer/index.js';
 import { enqueueSend, findRecentJobByMessageId } from '../queue/sendQueue.js';
 import { providerFor } from '../providers/index.js';
 import { logActivity } from '../observability/activity.js';
-import { loadAccount, requireScope } from './plugin.js';
+import { loadAccount, orgOf, requireScope } from './plugin.js';
 
 export const addressList = z.union([z.string().min(1), z.array(z.string().min(1)).min(1)]);
 
@@ -115,6 +115,7 @@ export async function submitMail(
 
   const job = enqueueSend({
     accountId: account.id,
+    orgId: orgOf(reply.request),
     source: 'api',
     raw,
     envelope: { from: account.email, to: opts.recipients },
@@ -141,7 +142,7 @@ export function registerSendRoutes(app: FastifyInstance) {
     '/accounts/:accountId/messages',
     async (req, reply) => {
       if (!requireScope(req, reply, 'send')) return;
-      const account = loadAccount(req.params.accountId, req);
+      const account = loadAccount(req.params.accountId, req, 'use');
       if (!account) return reply.code(404).send({ error: 'Unknown account' });
       if (account.status === 'disabled') {
         return reply.code(409).send({ error: 'Account is disabled' });

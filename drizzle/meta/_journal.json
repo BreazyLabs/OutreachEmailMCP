@@ -176,6 +176,13 @@
       "when": 1796642698569,
       "tag": "0024_instantly_warmup_fix",
       "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "6",
+      "when": 1796652142316,
+      "tag": "0025_account_shares",
+      "breakpoints": true
     }
   ]
 }

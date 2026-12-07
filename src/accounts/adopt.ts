@@ -8,11 +8,15 @@
  * workspace the subscriber no longer belongs to, so such webhooks in the
  * OLD workspace are deleted rather than left dangling (a nulled account_id
  * would silently widen them to every mailbox in that workspace instead).
+ * Workspaces the mailbox is shared with keep their share and webhooks; a
+ * share with the workspace it moves into is dropped (it owns it now).
  */
 
-import { and, eq, ne } from 'drizzle-orm';
+import { and, eq, notInArray } from 'drizzle-orm';
 import { db, schema } from '../db/index.js';
-import { assertCanAddAccount, getOrg } from '../tenancy/orgs.js';
+import { assertOrgActive, getOrg } from '../tenancy/orgs.js';
+import { allShares, sharedOrgIds } from './shares.js';
+import { parseTags, setAccountTags } from './tags.js';
 import { logActivity } from '../observability/activity.js';
 import type { Account } from '../db/schema.js';
 
@@ -28,12 +32,25 @@ export function adoptAccount(targetOrgId: string, accountId: string): { account:
   if (!account) throw new AdoptError('Unknown account', 404);
   const fromOrgId = account.orgId;
   if (fromOrgId === targetOrgId) return { account, fromOrgId };
-  // Throws QuotaError when the target is full or suspended; the caller maps it.
-  assertCanAddAccount(targetOrgId);
+  // Throws OrgSuspendedError when the target is suspended; the caller maps it.
+  assertOrgActive(targetOrgId);
   const now = Date.now();
+  // Share tags the new owner set while it was a sharee move onto the mailbox.
+  const share = db
+    .select({ tagsJson: schema.accountShares.tagsJson })
+    .from(schema.accountShares)
+    .where(and(eq(schema.accountShares.accountId, accountId), eq(schema.accountShares.orgId, targetOrgId)))
+    .get();
+  const shareTags = parseTags(share?.tagsJson);
   db.update(schema.accounts).set({ orgId: targetOrgId, updatedAt: now }).where(eq(schema.accounts.id, accountId)).run();
+  if (shareTags.length) setAccountTags(accountId, [...parseTags(account.tagsJson), ...shareTags]);
+  // The new owner no longer needs a share; the other sharees keep theirs.
+  db.delete(schema.accountShares)
+    .where(and(eq(schema.accountShares.accountId, accountId), eq(schema.accountShares.orgId, targetOrgId)))
+    .run();
+  const keep = [targetOrgId, ...sharedOrgIds(accountId)];
   db.delete(schema.webhooks)
-    .where(and(eq(schema.webhooks.accountId, accountId), ne(schema.webhooks.orgId, targetOrgId)))
+    .where(and(eq(schema.webhooks.accountId, accountId), notInArray(schema.webhooks.orgId, keep)))
     .run();
   logActivity({
     category: 'api',
@@ -48,7 +65,7 @@ export function adoptAccount(targetOrgId: string, accountId: string): { account:
   return { account: fresh, fromOrgId };
 }
 
-/** Every mailbox on the instance with the workspace it belongs to. */
+/** Every mailbox on the instance: the workspace that owns it and those it is shared with. */
 export function listAllAccounts(): {
   id: string;
   email: string;
@@ -58,7 +75,9 @@ export function listAllAccounts(): {
   createdAt: number;
   orgId: string;
   orgName: string | null;
+  sharedWith: string[];
 }[] {
+  const shares = allShares();
   return db
     .select({
       id: schema.accounts.id,
@@ -73,5 +92,6 @@ export function listAllAccounts(): {
     .from(schema.accounts)
     .leftJoin(schema.orgs, eq(schema.orgs.id, schema.accounts.orgId))
     .orderBy(schema.accounts.createdAt)
-    .all();
+    .all()
+    .map((a) => ({ ...a, sharedWith: shares.get(a.id) ?? [] }));
 }

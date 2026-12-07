@@ -25,6 +25,7 @@ import { orgWarmupOverview, accountWarmupDetail, recentWarmupMessages } from '..
 import { applyAccountSettings, runBulk } from '../warmup/api.js';
 import { enableWarmup, disableWarmup, pauseWarmup, resumeWarmup, setPersona } from '../warmup/state.js';
 import { getOrg } from '../tenancy/orgs.js';
+import { accountAccess, accountsSharedWith, tagsFor } from '../accounts/shares.js';
 import { config } from '../config.js';
 import { logger } from '../logger.js';
 import { logActivity } from '../observability/activity.js';
@@ -67,13 +68,15 @@ function text(data: unknown) {
   };
 }
 
-function accountFor(orgId: string, accountId: string) {
-  const account = db
-    .select()
-    .from(schema.accounts)
-    .where(and(eq(schema.accounts.id, accountId), eq(schema.accounts.orgId, orgId)))
-    .get();
-  if (!account) throw new Error(`Unknown account: ${accountId}`);
+// `need` as for the REST loadAccount: 'own' = owner only, 'use' = the owner
+// or a workspace the mailbox is shared with (accounts/shares.ts).
+function accountFor(orgId: string, accountId: string, need: 'own' | 'use' = 'own') {
+  const account = db.select().from(schema.accounts).where(eq(schema.accounts.id, accountId)).get();
+  const access = account ? accountAccess(account, orgId) : null;
+  if (!account || !access) throw new Error(`Unknown account: ${accountId}`);
+  if (access === 'shared' && need === 'own') {
+    throw new Error(`Account ${accountId} is shared with this workspace; only the workspace that owns it can do this`);
+  }
   return account;
 }
 
@@ -87,15 +90,18 @@ export function buildMcpServer(auth: McpAuth): McpServer {
   if (can('read')) {
     server.tool(
       'list_accounts',
-      'List all connected email accounts (Gmail / Microsoft 365) in this workspace with their status.',
+      'List all connected email accounts (Gmail / Microsoft 365) in this workspace with their status, including those another workspace shares with it (shared: true; those can be read and sent from, not managed).',
       {},
       async () => {
-        const rows = db
-          .select()
-          .from(schema.accounts)
-          .where(eq(schema.accounts.orgId, auth.orgId))
-          .orderBy(desc(schema.accounts.createdAt))
-          .all();
+        const rows = [
+          ...db
+            .select()
+            .from(schema.accounts)
+            .where(eq(schema.accounts.orgId, auth.orgId))
+            .orderBy(desc(schema.accounts.createdAt))
+            .all(),
+          ...accountsSharedWith(auth.orgId),
+        ];
         return text(
           rows.map((a) => ({
             id: a.id,
@@ -103,6 +109,7 @@ export function buildMcpServer(auth: McpAuth): McpServer {
             email: a.email,
             displayName: a.displayName,
             status: a.status,
+            shared: a.orgId !== auth.orgId,
           })),
         );
       },
@@ -113,7 +120,7 @@ export function buildMcpServer(auth: McpAuth): McpServer {
       'List the mail folders/labels of a connected account.',
       { accountId: z.string() },
       async ({ accountId }) => {
-        const account = accountFor(auth.orgId, accountId);
+        const account = accountFor(auth.orgId, accountId, 'use');
         return text(await providerFor(account.provider).listFolders(account.id));
       },
     );
@@ -130,7 +137,7 @@ export function buildMcpServer(auth: McpAuth): McpServer {
         includeWarmup: z.boolean().optional().describe('Include warmup-pool messages (default false)'),
       },
       async ({ accountId, folder, query, limit, pageToken, includeWarmup }) => {
-        const account = accountFor(auth.orgId, accountId);
+        const account = accountFor(auth.orgId, accountId, 'use');
         return text(
           await listMessagesFiltered(account, { folder, query, limit, pageToken }, includeWarmup ?? false),
         );
@@ -142,7 +149,7 @@ export function buildMcpServer(auth: McpAuth): McpServer {
       'Fetch a full message (headers, text and html body, attachment list) by id.',
       { accountId: z.string(), messageId: z.string() },
       async ({ accountId, messageId }) => {
-        const account = accountFor(auth.orgId, accountId);
+        const account = accountFor(auth.orgId, accountId, 'use');
         const raw = await providerFor(account.provider).getMessageRaw(account.id, messageId);
         const parsed = await simpleParser(raw);
         return text({
@@ -177,7 +184,7 @@ export function buildMcpServer(auth: McpAuth): McpServer {
         includeWarmup: z.boolean().optional().describe('Include warmup-engine sends (default false)'),
       },
       async ({ accountId, status, limit, includeWarmup }) => {
-        const account = accountFor(auth.orgId, accountId);
+        const account = accountFor(auth.orgId, accountId, 'use');
         const conditions = [eq(schema.sendJobs.accountId, account.id)];
         if (status) conditions.push(eq(schema.sendJobs.status, status));
         if (!includeWarmup) conditions.push(ne(schema.sendJobs.source, 'warmup'));
@@ -198,7 +205,7 @@ export function buildMcpServer(auth: McpAuth): McpServer {
       'Get the delivery status of a previously queued send job.',
       { accountId: z.string(), jobId: z.string() },
       async ({ accountId, jobId }) => {
-        const account = accountFor(auth.orgId, accountId);
+        const account = accountFor(auth.orgId, accountId, 'use');
         const job = db
           .select()
           .from(schema.sendJobs)
@@ -234,7 +241,7 @@ export function buildMcpServer(auth: McpAuth): McpServer {
         if (input.text === undefined && input.html === undefined) {
           throw new Error('Provide at least one of "text" or "html"');
         }
-        const account = accountFor(auth.orgId, input.accountId);
+        const account = accountFor(auth.orgId, input.accountId, 'use');
         if (account.status === 'disabled') throw new Error('Account is disabled');
         const from = account.displayName
           ? `"${account.displayName.replaceAll('"', '')}" <${account.email}>`
@@ -259,6 +266,7 @@ export function buildMcpServer(auth: McpAuth): McpServer {
         }
         const job = enqueueSend({
           accountId: account.id,
+          orgId: auth.orgId,
           source: 'api',
           raw,
           envelope: {
@@ -336,8 +344,9 @@ export function buildMcpServer(auth: McpAuth): McpServer {
         const org = getOrg(auth.orgId);
         if (!org) throw new Error('Unknown organization');
         if (accountId) {
-          const account = accountFor(auth.orgId, accountId);
-          return text(accountWarmupDetail(account, org));
+          const account = accountFor(auth.orgId, accountId, 'use');
+          const detail = accountWarmupDetail(account, getOrg(account.orgId) ?? org);
+          return text({ ...detail, summary: { ...detail.summary, tags: tagsFor(account, auth.orgId) } });
         }
         const overview = orgWarmupOverview(org);
         return text({
@@ -366,7 +375,7 @@ export function buildMcpServer(auth: McpAuth): McpServer {
       'Warmup mail sent and received by a mailbox, with where each landed (inbox/spam/category/missing) and what happened to it (read, starred, replied, forwarded, rescued).',
       { accountId: z.string(), limit: z.number().int().min(1).max(500).optional() },
       async ({ accountId, limit }) => {
-        const account = accountFor(auth.orgId, accountId);
+        const account = accountFor(auth.orgId, accountId, 'use');
         return text(recentWarmupMessages(account.id, limit ?? 50));
       },
     );

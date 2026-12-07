@@ -52,7 +52,7 @@ export function registerWebhookRoutes(app: FastifyInstance) {
   app.post('/webhooks', async (req, reply) => {
       if (!requireScope(req, reply, 'webhooks')) return;
     const body = createSchema.parse(req.body);
-    if (body.accountId && !loadAccount(body.accountId, req)) {
+    if (body.accountId && !loadAccount(body.accountId, req, 'use')) {
       return reply.code(404).send({ error: 'Unknown account' });
     }
     if (!config.WEBHOOKS_ALLOW_PRIVATE && (await isPrivateWebhookTarget(body.url))) {

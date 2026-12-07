@@ -32,7 +32,7 @@ import {
 import { connectReturnFallback, connectReturnRedirect } from './connect-return.js';
 import { parseTags } from '../accounts/tags.js';
 import { describeOutcome, isOutcomeCode, type OutcomeCode } from './connect-outcomes.js';
-import { assertCanAddAccount, countAccounts, getOrg, planLimits, QuotaError } from '../tenancy/orgs.js';
+import { assertOrgActive, countAccounts, getOrg, OrgSuspendedError } from '../tenancy/orgs.js';
 import { logActivity } from '../observability/activity.js';
 
 function isProviderName(v: string): v is ProviderName {
@@ -146,10 +146,8 @@ function renderConnectPage(
         .all()
         .filter((a) => tags.length === 0 || carriesAll(a.tagsJson, tags))
     : [];
-  const limits = org ? planLimits(org) : null;
-  const used = org ? countAccounts(org.id) : 0;
   // A tagged link sees its own mailboxes only, so it must not learn the org
-  // total either: show its own count and no maximum.
+  // total either: show its own count.
   const partitioned = tags.length > 0;
   const scope = opts.scope ?? 'any';
   const providers = (['google', 'microsoft'] as ProviderName[])
@@ -166,13 +164,7 @@ function renderConnectPage(
     outcome,
     workspace: org?.name ?? null,
     accounts,
-    usage: limits
-      ? {
-          used: partitioned ? accounts.length : used,
-          max: !partitioned && Number.isFinite(limits.maxAccounts) ? limits.maxAccounts : null,
-          full: used >= limits.maxAccounts,
-        }
-      : null,
+    usage: org ? { used: partitioned ? accounts.length : countAccounts(org.id) } : null,
     providers,
     token: opts.token,
   });
@@ -282,14 +274,9 @@ export function registerOauthRoutes(app: FastifyInstance) {
 
       if (!providerEnabled(provider)) return bail('provider_disabled');
       try {
-        assertCanAddAccount(orgId);
+        assertOrgActive(orgId);
       } catch (err) {
-        if (err instanceof QuotaError) {
-          const org = getOrg(orgId);
-          return bail(org && org.status !== 'active' ? 'suspended' : 'quota', {
-            detail: err.message,
-          });
-        }
+        if (err instanceof OrgSuspendedError) return bail('suspended', { detail: err.message });
         throw err;
       }
       // Recorded so "did they even get to the consent screen?" is answerable
@@ -433,13 +420,13 @@ export function registerOauthRoutes(app: FastifyInstance) {
         return finish('no_refresh_token', { email: profile.email });
       }
       if (!existing) {
-        // Re-check at the point of insert: several link flows can be in the air
-        // at once, so the check at /start is not enough to hold the plan limit.
+        // Re-check at the point of insert: the workspace may have been
+        // suspended while the consent screen was open.
         try {
-          assertCanAddAccount(orgId);
+          assertOrgActive(orgId);
         } catch (err) {
-          if (err instanceof QuotaError) {
-            return finish('quota', { email: profile.email, detail: err.message });
+          if (err instanceof OrgSuspendedError) {
+            return finish('suspended', { email: profile.email, detail: err.message });
           }
           throw err;
         }

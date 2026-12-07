@@ -14,7 +14,7 @@
 
   <% if (!token) { %>
     <div class="card">
-      <p class="muted" style="margin:0">Nothing else can be done from this page. Once you have a working link, open it again — the same link connects as many mailboxes as the workspace allows.</p>
+      <p class="muted" style="margin:0">Nothing else can be done from this page. Once you have a working link, open it again — the same link connects as many mailboxes as you like.</p>
     </div>
   <% } else { %>
 
@@ -23,13 +23,11 @@
       <p class="muted" style="margin:0 0 1rem">
         <% if (workspace) { %>Workspace: <strong><%= workspace %></strong><% } %>
         <% if (usage) { %>
-          · <%= usage.used %><% if (usage.max) { %> of <%= usage.max %><% } %> mailbox<%= usage.used === 1 ? '' : 'es' %> connected
+          · <%= usage.used %> mailbox<%= usage.used === 1 ? '' : 'es' %> connected
         <% } %>
       </p>
 
-      <% if (usage && usage.full) { %>
-        <p class="alert error" style="margin:0">This workspace is at its mailbox limit. An admin must upgrade the plan or disconnect a mailbox before another can be added.</p>
-      <% } else if (providers.length === 0) { %>
+      <% if (providers.length === 0) { %>
         <p class="alert error" style="margin:0">No mail providers are configured on this server, so nothing can be connected yet. Ask an admin to set this up.</p>
       <% } else { %>
         <div class="row">

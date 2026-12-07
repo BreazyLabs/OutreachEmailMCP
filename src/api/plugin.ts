@@ -4,7 +4,8 @@ import { ZodError } from 'zod';
 import { db, schema } from '../db/index.js';
 import { hashApiKey } from '../crypto/credentials.js';
 import { AuthError, MessageGoneError, PermanentError, RetryableError } from '../providers/errors.js';
-import { QuotaError } from '../tenancy/orgs.js';
+import { OrgSuspendedError } from '../tenancy/orgs.js';
+import { accountAccess } from '../accounts/shares.js';
 
 export async function apiKeyAuth(req: FastifyRequest, reply: FastifyReply): Promise<void> {
   const header = req.headers.authorization;
@@ -53,15 +54,29 @@ export function requireScope(
   return false;
 }
 
+// Thrown by loadAccount when a workspace the mailbox is shared with asks for
+// something only the owner may do; answered 403.
+export class OwnerOnlyError extends Error {
+  constructor(message = 'This mailbox is shared with your workspace; only the workspace that owns it can do this') {
+    super(message);
+  }
+}
+
 // Account lookup scoped to the requesting org — cross-tenant ids read as 404.
-export function loadAccount(accountId: string, req?: FastifyRequest) {
+// `need` = 'own' (default): owner only, a sharee gets OwnerOnlyError (403);
+// 'use': the owner or a workspace it is shared with (accounts/shares.ts says
+// what sharing covers).
+export function loadAccount(accountId: string, req?: FastifyRequest, need: 'own' | 'use' = 'own') {
   const account = db
     .select()
     .from(schema.accounts)
     .where(eq(schema.accounts.id, accountId))
     .get();
   if (!account) return undefined;
-  if (req && account.orgId !== orgOf(req)) return undefined;
+  if (!req) return account;
+  const access = accountAccess(account, orgOf(req));
+  if (!access) return undefined;
+  if (access === 'shared' && need === 'own') throw new OwnerOnlyError();
   return account;
 }
 
@@ -74,7 +89,10 @@ export function registerApiErrorHandler(app: FastifyInstance) {
         details: err.issues.map((i) => ({ path: i.path.join('.'), message: i.message })),
       });
     }
-    if (err instanceof QuotaError) {
+    if (err instanceof OwnerOnlyError) {
+      return reply.code(403).send({ error: err.message });
+    }
+    if (err instanceof OrgSuspendedError) {
       return reply.code(429).send({ error: err.message });
     }
     if (err instanceof AuthError) {

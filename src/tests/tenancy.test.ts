@@ -4,8 +4,6 @@ process.env.MASTER_KEY = Buffer.alloc(32, 7).toString('base64');
 process.env.DATA_DIR = './data-test/tenancy';
 process.env.BASE_URL = 'http://localhost:3000'; // vite injects BASE_URL='/'
 process.env.SAAS_MODE = 'true';
-process.env.PLAN_FREE_MAX_ACCOUNTS = '1';
-process.env.PLAN_FREE_DAILY_SENDS = '2';
 
 describe('tenancy', () => {
   let orgA: string;
@@ -139,47 +137,40 @@ describe('tenancy', () => {
     expect(missingScopes('google', '')).toEqual([]);
   });
 
-  it('enforces account and send quotas per plan', async () => {
-    const { assertCanAddAccount, assertCanSend, QuotaError } = await import(
-      '../tenancy/orgs.js'
-    );
+  it('has no workspace limits on mailboxes or sends; only suspension blocks', async () => {
+    const { assertOrgActive, OrgSuspendedError } = await import('../tenancy/orgs.js');
+    const { enqueueSend } = await import('../queue/sendQueue.js');
     const { db, schema } = await import('../db/index.js');
+    const { eq } = await import('drizzle-orm');
     const { nanoid } = await import('nanoid');
     const now = Date.now();
 
-    expect(() => assertCanAddAccount(orgA)).not.toThrow();
-    const accountId = nanoid();
-    db.insert(schema.accounts)
-      .values({
-        id: accountId,
-        orgId: orgA,
-        provider: 'google',
-        email: `${accountId}@test.com`,
-        status: 'active',
-        createdAt: now,
-        updatedAt: now,
-      })
-      .run();
-    // free plan capped at 1 account
-    expect(() => assertCanAddAccount(orgA)).toThrow(QuotaError);
-
-    // free plan capped at 2 sends/24h
-    expect(() => assertCanSend(orgA)).not.toThrow();
-    for (let i = 0; i < 2; i++) {
-      db.insert(schema.sendJobs)
-        .values({
-          id: nanoid(),
-          accountId,
-          source: 'api',
-          status: 'sent',
-          rawPath: null,
-          envelopeJson: '{}',
-          nextAttemptAt: now,
-          createdAt: now,
-        })
+    // Far beyond any former free-plan cap (2 mailboxes, 100 sends/24h).
+    const ids: string[] = [];
+    for (let i = 0; i < 30; i++) {
+      expect(() => assertOrgActive(orgA)).not.toThrow();
+      const id = nanoid();
+      ids.push(id);
+      db.insert(schema.accounts)
+        .values({ id, orgId: orgA, provider: 'google', email: `${id}@test.com`, status: 'active', createdAt: now, updatedAt: now })
         .run();
     }
-    expect(() => assertCanSend(orgA)).toThrow(QuotaError);
+    for (let i = 0; i < 150; i++) {
+      db.insert(schema.sendJobs)
+        .values({ id: nanoid(), accountId: ids[0]!, source: 'api', status: 'sent', rawPath: null, envelopeJson: '{}', nextAttemptAt: now, createdAt: now })
+        .run();
+    }
+    const job = enqueueSend({ accountId: ids[0]!, source: 'api', raw: Buffer.from('Subject: s\r\n\r\nb'), envelope: { from: 'a@test.com', to: ['x@to.test'] }, subject: 's' });
+    expect(job.status).toBe('queued');
+
+    // A suspended workspace can neither add nor send.
+    db.update(schema.orgs).set({ status: 'suspended' }).where(eq(schema.orgs.id, orgA)).run();
+    expect(() => assertOrgActive(orgA)).toThrow(OrgSuspendedError);
+    expect(() =>
+      enqueueSend({ accountId: ids[0]!, source: 'api', raw: Buffer.from('Subject: s\r\n\r\nb'), envelope: { from: 'a@test.com', to: ['x@to.test'] }, subject: 's' }),
+    ).toThrow(OrgSuspendedError);
+    db.update(schema.orgs).set({ status: 'active' }).where(eq(schema.orgs.id, orgA)).run();
+    expect(() => assertOrgActive('org_nope')).toThrow(OrgSuspendedError);
   });
 
   it('reports unhealthy mailboxes in the daily check', async () => {
@@ -210,17 +201,6 @@ describe('tenancy', () => {
     const text = renderHealthReportText(report);
     expect(text).toContain('CRITICAL');
     expect(text).toContain('refresh token revoked');
-  });
-
-  it('scopes quota counting to the org', async () => {
-    const { assertCanSend, createOrgWithOwner } = await import('../tenancy/orgs.js');
-    const orgB = createOrgWithOwner({
-      orgName: 'B',
-      email: 'b@b.test',
-      password: 'password-abc',
-    }).orgId;
-    // org A is at its limit; org B is untouched
-    expect(() => assertCanSend(orgB)).not.toThrow();
   });
 });
 

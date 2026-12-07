@@ -21,18 +21,18 @@
   <% } %>
 </div>
 <%
-  const meter = (used, max) => Number.isFinite(max) && max > 0 ? Math.min(100, Math.round((used / max) * 100)) : null;
+  // No workspace limits on mailboxes or sends: these are usage figures.
   const lines = [
-    { label: 'Connected mailboxes', used: usage.accounts, max: usage.maxAccounts },
-    { label: 'Sends, last 24h', used: usage.sends24h, max: usage.dailySends },
+    { label: 'Connected mailboxes', used: usage.accounts },
+    { label: 'Sends, last 24h', used: usage.sends24h },
   ];
 %>
 <div class="kpis">
-  <% for (const l of lines) { const p = meter(l.used, l.max); %>
-  <div class="kpi <%= p !== null && p >= 90 ? 'warn' : '' %>">
-    <div class="n"><%= l.used %><small> / <%= Number.isFinite(l.max) ? l.max : '∞' %></small></div>
+  <% for (const l of lines) { %>
+  <div class="kpi">
+    <div class="n"><%= l.used %></div>
     <div class="l"><%= l.label %></div>
-    <% if (p !== null) { %><div style="height:6px; border-radius:99px; background:var(--line-soft); margin-top:0.6rem; overflow:hidden"><div style="height:100%; width:<%= p %>%; background:<%= p >= 90 ? 'var(--warn)' : 'var(--accent)' %>"></div></div><% } else { %><div class="muted">unlimited</div><% } %>
+    <div class="muted">unlimited</div>
   </div>
   <% } %>
 </div>

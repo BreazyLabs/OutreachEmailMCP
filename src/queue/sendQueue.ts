@@ -8,7 +8,7 @@ import { config } from '../config.js';
 import { logger } from '../logger.js';
 import { extractHeader, ensureEnvelopeRecipients } from '../utils/mime-headers.js';
 import { normalizeMessageId } from '../inbound/classify.js';
-import { assertCanSend } from '../tenancy/orgs.js';
+import { assertOrgActive } from '../tenancy/orgs.js';
 import type { SendJob } from '../db/schema.js';
 
 export interface Envelope {
@@ -20,9 +20,11 @@ export interface Envelope {
 // waiting for the next poll tick.
 export const queueEvents = new EventEmitter();
 
-// Throws QuotaError when the owning org is suspended or over its send limit.
+// Throws OrgSuspendedError when the owning org is suspended, or the
+// requesting one (`orgId`, a workspace the mailbox is shared with) is.
 export function enqueueSend(input: {
   accountId: string;
+  orgId?: string;
   source: 'api' | 'smtp' | 'warmup';
   raw: Buffer;
   envelope: Envelope;
@@ -34,9 +36,11 @@ export function enqueueSend(input: {
     .from(schema.accounts)
     .where(eq(schema.accounts.id, input.accountId))
     .get();
-  // Warmup has its own per-plan cap (enforced by the engine); it must not
-  // eat into the workspace's real send quota.
-  if (account && input.source !== 'warmup') assertCanSend(account.orgId);
+  // Warmup is the engine's own traffic and keeps running regardless.
+  if (account && input.source !== 'warmup') {
+    assertOrgActive(account.orgId);
+    if (input.orgId && input.orgId !== account.orgId) assertOrgActive(input.orgId);
+  }
   const id = nanoid();
   const rawPath = path.join(config.messagesDir, `${id}.eml`);
   const raw = ensureEnvelopeRecipients(input.raw, input.envelope.to);
