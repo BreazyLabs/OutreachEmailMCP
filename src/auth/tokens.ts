@@ -1,4 +1,4 @@
-import { eq } from 'drizzle-orm';
+import { and, eq, ne } from 'drizzle-orm';
 import { db, schema } from '../db/index.js';
 import { encryptSecret, decryptSecret } from '../crypto/secrets.js';
 import { refreshTokenGrant, type ProviderName, type TokenSet } from '../providers/oauth.js';
@@ -115,10 +115,13 @@ function clearProviderProblem(provider: string): void {
   logActivity({ category: 'oauth', action: 'provider-config', status: 'ok', detail: `${provider}: app credentials accepted again` });
 }
 
+/** A disabled account stays disabled: a refresh that was already in flight
+ *  when it was disabled (or replaced) must not turn it back into a broken
+ *  mailbox that sweeps retry and sequencer syncs report. */
 export function markAuthError(accountId: string, message: string): void {
   db.update(schema.accounts)
     .set({ status: 'auth_error', lastError: message.slice(0, 500), updatedAt: Date.now() })
-    .where(eq(schema.accounts.id, accountId))
+    .where(and(eq(schema.accounts.id, accountId), ne(schema.accounts.status, 'disabled')))
     .run();
 }
 

@@ -6,6 +6,7 @@ import { logger } from '../logger.js';
 
 export type ActivityCategory =
   | 'domains'
+  | 'instantly'
   | 'smtp'
   | 'imap'
   | 'api'

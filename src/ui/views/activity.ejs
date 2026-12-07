@@ -18,7 +18,7 @@
       </select>
       <select name="category" aria-label="Category">
         <option value="">All categories</option>
-        <% for (const c of ['smtp','imap','api','mcp','delivery','poll','webhook','oauth','warmup','domains','health']) { %>
+        <% for (const c of ['smtp','imap','api','mcp','delivery','poll','webhook','oauth','warmup','domains','instantly','health']) { %>
         <option value="<%= c %>" <%= filters.category === c ? 'selected' : '' %>><%= c %></option>
         <% } %>
       </select>

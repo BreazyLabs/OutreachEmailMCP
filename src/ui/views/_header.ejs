@@ -271,6 +271,7 @@
     card: '<rect width="20" height="14" x="2" y="5" rx="2"/><path d="M2 10h20"/>',
     out: '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="m16 17 5-5-5-5"/><path d="M21 12H9"/>',
     menu: '<path d="M4 6h16M4 12h16M4 18h16"/>',
+    zap: '<path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/>',
   };
   const svg = (k) => '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + ico[k] + '</svg>';
   const logo = '<span class="logo"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg></span>';
@@ -278,6 +279,7 @@
     { group: 'Outreach', items: [
       { href: '/ui', label: 'Mailboxes', icon: 'mail', on: cur === 'dashboard' || cur === 'account' },
       { href: '/ui/domains', label: 'Domains', icon: 'globe', on: cur === 'domains' },
+      { href: '/ui/instantly', label: 'Instantly', icon: 'zap', on: cur === 'instantly' },
     ] },
     { group: 'Monitor', items: [
       { href: '/ui/sendlog', label: 'Send log', icon: 'send', on: cur === 'sendlog' },
@@ -291,7 +293,7 @@
   if (typeof saasMode !== 'undefined' && saasMode) nav.push({ group: 'Account', items: [{ href: '/ui/billing', label: 'Billing', icon: 'card', on: cur === 'billing' }] });
   const wsName = typeof orgName !== 'undefined' && orgName ? orgName : 'Workspace';
 %>
-<body class="<%= cur === 'dashboard' || cur === 'account' || cur === 'domains' ? 'wide' : '' %>">
+<body class="<%= cur === 'dashboard' || cur === 'account' || cur === 'domains' || cur === 'instantly' ? 'wide' : '' %>">
 <% if (shell) { %>
 <div class="app">
   <aside class="sidebar" id="sidebar">

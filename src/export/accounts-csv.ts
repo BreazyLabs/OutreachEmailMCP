@@ -5,6 +5,7 @@ import { createSmtpCredential, smtpAdvertisedHost, advertisedPorts } from '../sm
 import { config } from '../config.js';
 import { namesFor } from '../accounts/profile.js';
 import { parseTags } from '../accounts/tags.js';
+import type { Account } from '../db/schema.js';
 
 export interface ExportFilter {
   /** Only these mailboxes (ids); everything in the workspace when absent. */
@@ -32,6 +33,20 @@ function csvField(value: string | number | null): string {
   return /[",\n\r]/.test(s) ? `"${s.replaceAll('"', '""')}"` : s;
 }
 
+/** The mailbox's newest live proxy login; one is made when it has none. */
+export function proxyLoginFor(account: Account): { username: string; password: string } {
+  const credential = db
+    .select()
+    .from(schema.smtpCredentials)
+    .where(eq(schema.smtpCredentials.accountId, account.id))
+    .orderBy(desc(schema.smtpCredentials.createdAt))
+    .all()
+    .find((c) => !c.revokedAt);
+  return credential
+    ? { username: credential.username, password: decryptSecret(credential.passwordEnc) }
+    : createSmtpCredential(account);
+}
+
 // One row per non-disabled account with ready-to-use proxy credentials.
 // Accounts without an active SMTP credential get one auto-generated, so every
 // export is complete and directly importable.
@@ -51,16 +66,7 @@ export function collectExportRows(orgId: string, filter: ExportFilter = {}): Acc
     if (account.status === 'disabled') continue;
     if (wanted && !wanted.has(account.id)) continue;
     if (tag && !parseTags(account.tagsJson).some((t) => t.toLowerCase() === tag)) continue;
-    const credential = db
-      .select()
-      .from(schema.smtpCredentials)
-      .where(eq(schema.smtpCredentials.accountId, account.id))
-      .orderBy(desc(schema.smtpCredentials.createdAt))
-      .all()
-      .find((c) => !c.revokedAt);
-    const { username, password } = credential
-      ? { username: credential.username, password: decryptSecret(credential.passwordEnc) }
-      : createSmtpCredential(account);
+    const { username, password } = proxyLoginFor(account);
     const names = namesFor(account);
     rows.push({
       email: account.email,

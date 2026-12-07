@@ -243,3 +243,14 @@ describe('SMTP end to end: 250 only after the provider accepted', () => {
     expect(sendCalls.filter((c) => c === 'e2e-dup')).toHaveLength(1);
   });
 });
+
+describe('a refresh that fails after the account was disabled', () => {
+  it('leaves it disabled', async () => {
+    await seedAccount('dis-1', 'disabled');
+    const { markAuthError } = await vi.importActual<typeof import('../auth/tokens.js')>('../auth/tokens.js');
+    markAuthError('dis-1', 'invalid_grant');
+    const { db, schema } = await import('../db/index.js');
+    const { eq } = await import('drizzle-orm');
+    expect(db.select().from(schema.accounts).where(eq(schema.accounts.id, 'dis-1')).get()!.status).toBe('disabled');
+  });
+});

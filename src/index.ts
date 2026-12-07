@@ -31,6 +31,8 @@ import { registerWebhookRoutes } from './api/webhooks.js';
 import { registerStatsRoutes } from './api/stats.js';
 import { registerProvisioningRoutes } from './api/provisioning.js';
 import { registerDomainRoutes } from './api/domains.js';
+import { registerInstantlyRoutes } from './api/instantly.js';
+import { startInstantlySync } from './instantly/sync.js';
 import { startSendWorker } from './queue/worker.js';
 import { startSmtpServer } from './smtp/server.js';
 import { startImapServer } from './imap/server.js';
@@ -114,6 +116,7 @@ async function main() {
       registerStatsRoutes(api);
       registerWarmupRoutes(api);
       registerDomainRoutes(api);
+      registerInstantlyRoutes(api);
     },
     { prefix: '/api/v1' },
   );
@@ -161,6 +164,7 @@ async function main() {
         startHealthReporter(),
         startWarmupEngine(),
         startOrderSync(),
+        startInstantlySync(),
       ];
       stopWorkers = () => {
         for (const stop of stops.reverse()) {

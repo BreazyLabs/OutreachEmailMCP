@@ -585,7 +585,7 @@ export const integrations = sqliteTable(
     orgId: text('org_id')
       .notNull()
       .references(() => orgs.id, { onDelete: 'cascade' }),
-    provider: text('provider', { enum: ['namecheap', 'premiuminboxes'] }).notNull(),
+    provider: text('provider', { enum: ['namecheap', 'premiuminboxes', 'instantly'] }).notNull(),
     /** Encrypted JSON: keys, usernames, registrant contact, PI hosting block. */
     configEnc: text('config_enc').notNull(),
     /** Last successful call, for the status line. */
@@ -652,3 +652,51 @@ export type Integration = typeof integrations.$inferSelect;
 export type Domain = typeof domains.$inferSelect;
 export type ProviderOrder = typeof providerOrders.$inferSelect;
 
+
+/**
+ * A mailbox as the workspace's Instantly account sees it, matched to the
+ * gateway account by address. Mirrors Instantly's last-seen state and holds
+ * what the gateway wants there (sending volume) and what it did (paused it,
+ * marked it fixed), so the sync only undoes its own actions.
+ */
+export const instantlyAccounts = sqliteTable(
+  'instantly_accounts',
+  {
+    id: text('id').primaryKey(),
+    orgId: text('org_id')
+      .notNull()
+      .references(() => orgs.id, { onDelete: 'cascade' }),
+    email: text('email').notNull(),
+    /** The gateway account this address resolves to (the active one when there are two). */
+    accountId: text('account_id').references(() => accounts.id, { onDelete: 'set null' }),
+    /** Instantly's view, as last listed. provider_code 1 = custom IMAP/SMTP (i.e. through the gateway). */
+    providerCode: integer('provider_code'),
+    /** 1 active, 2 paused, 3 maintenance, -1 connection error, -2 soft bounce error, -3 sending error. */
+    status: integer('status'),
+    /** 1 active, 0 paused, -1 banned, -2 spam folder unknown, -3 permanent suspension. */
+    warmupStatus: integer('warmup_status'),
+    dailyLimit: integer('daily_limit'),
+    sendingGap: integer('sending_gap'),
+    warmupScore: integer('warmup_score'),
+    statusMessage: text('status_message'),
+    seenAt: integer('seen_at'),
+    /** What the gateway wants set in Instantly; null = leave Instantly's value alone. */
+    desiredDailyLimit: integer('desired_daily_limit'),
+    desiredSendingGap: integer('desired_sending_gap'),
+    /** Set when the sync paused it because the gateway side broke; only those are resumed. */
+    pausedByUs: integer('paused_by_us').notNull().default(0),
+    pauseReason: text('pause_reason'),
+    fixAttempts: integer('fix_attempts').notNull().default(0),
+    lastFixAt: integer('last_fix_at'),
+    /** Something the sync cannot fix itself, for a person to look at. */
+    needsAttention: text('needs_attention'),
+    lastAction: text('last_action'),
+    lastActionAt: integer('last_action_at'),
+    lastError: text('last_error'),
+    createdAt: integer('created_at').notNull(),
+    updatedAt: integer('updated_at').notNull(),
+  },
+  (t) => [uniqueIndex('instantly_accounts_org_email').on(t.orgId, t.email)],
+);
+
+export type InstantlyAccount = typeof instantlyAccounts.$inferSelect;

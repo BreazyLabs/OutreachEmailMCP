@@ -38,8 +38,31 @@ export interface PremiumInboxesConfig {
   };
 }
 
-export type IntegrationProvider = 'namecheap' | 'premiuminboxes';
-type ConfigOf<P extends IntegrationProvider> = P extends 'namecheap' ? NamecheapConfig : PremiumInboxesConfig;
+/** The workspace's Instantly account, kept in step with the gateway. */
+export interface InstantlyConfig {
+  apiKey: string;
+  /** Pause a mailbox in Instantly while the gateway cannot send for it; resume when it can. */
+  autoPause: boolean;
+  /** Mark a mailbox fixed in Instantly when Instantly reports an error but the gateway side works. */
+  autoReconnect: boolean;
+  /** Mirror the gateway's warmup on/off into Instantly's warmup. */
+  manageWarmup: boolean;
+  /** Push daily limit / sending gap set on the gateway into Instantly. */
+  manageLimits: boolean;
+}
+
+export type IntegrationProvider = 'namecheap' | 'premiuminboxes' | 'instantly';
+type ConfigOf<P extends IntegrationProvider> = P extends 'namecheap'
+  ? NamecheapConfig
+  : P extends 'premiuminboxes'
+    ? PremiumInboxesConfig
+    : InstantlyConfig;
+
+/** Only the workspace's own row, never the shared workspace's: for services
+ *  that act on the workspace's own data (its Instantly account). */
+export function getOwnIntegration<P extends IntegrationProvider>(orgId: string, provider: P): ConfigOf<P> | null {
+  return ownIntegration(orgId, provider);
+}
 
 function ownIntegration<P extends IntegrationProvider>(orgId: string, provider: P): ConfigOf<P> | null {
   const row = db

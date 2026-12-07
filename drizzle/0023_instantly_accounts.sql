@@ -1,0 +1,30 @@
+CREATE TABLE `instantly_accounts` (
+	`id` text PRIMARY KEY NOT NULL,
+	`org_id` text NOT NULL,
+	`email` text NOT NULL,
+	`account_id` text,
+	`provider_code` integer,
+	`status` integer,
+	`warmup_status` integer,
+	`daily_limit` integer,
+	`sending_gap` integer,
+	`warmup_score` integer,
+	`status_message` text,
+	`seen_at` integer,
+	`desired_daily_limit` integer,
+	`desired_sending_gap` integer,
+	`paused_by_us` integer DEFAULT 0 NOT NULL,
+	`pause_reason` text,
+	`fix_attempts` integer DEFAULT 0 NOT NULL,
+	`last_fix_at` integer,
+	`needs_attention` text,
+	`last_action` text,
+	`last_action_at` integer,
+	`last_error` text,
+	`created_at` integer NOT NULL,
+	`updated_at` integer NOT NULL,
+	FOREIGN KEY (`org_id`) REFERENCES `orgs`(`id`) ON UPDATE no action ON DELETE cascade,
+	FOREIGN KEY (`account_id`) REFERENCES `accounts`(`id`) ON UPDATE no action ON DELETE set null
+);
+--> statement-breakpoint
+CREATE UNIQUE INDEX `instantly_accounts_org_email` ON `instantly_accounts` (`org_id`,`email`);
