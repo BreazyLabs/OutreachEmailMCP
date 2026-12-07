@@ -233,21 +233,105 @@ describe('adding gateway mailboxes to Instantly', () => {
   });
 });
 
-describe('the page renders', () => {
-  it('renders with rows in every state', async () => {
+describe('banned warmup in Instantly', () => {
+  it('switches it back on while the gateway can send, at most once a day', async () => {
+    const { syncInstantly, WARMUP_RETRY_MS } = await import('../instantly/sync.js');
+    const { db, schema } = await import('../db/index.js');
+    await seed('b1', 'b1@inst.test');
+    await seed('b2', 'b2@inst.test', 'auth_error');
+    fake.add('b1@inst.test', { warmup_status: -1 });
+    fake.add('b2@inst.test', { warmup_status: -1 });
+    for (const id of ['b1', 'b2']) db.insert(schema.warmupAccounts).values({ accountId: id, enabled: 1, state: 'ramping', createdAt: T0, updatedAt: T0 }).run();
+    fake.accounts.get('b1@inst.test')!.warmup_status = -1;
+    const sticky = fake.setWarmup.bind(fake);
+    fake.setWarmup = async (emails: string[], on: boolean) => { fake.calls.push(`warmup ${on ? 'on' : 'off'} ${emails.join(',')}`); }; // Instantly keeps it banned
+    try {
+      await syncInstantly(orgId, T0);
+      expect(fake.calls).toContain('warmup on b1@inst.test');
+      expect(fake.calls.some((c) => c.includes('b2@') && c.startsWith('warmup'))).toBe(false); // dead mailbox: paused instead
+      fake.calls = [];
+      await syncInstantly(orgId, T0 + 3600_000);
+      expect(fake.calls.some((c) => c.startsWith('warmup'))).toBe(false);
+      await syncInstantly(orgId, T0 + WARMUP_RETRY_MS);
+      expect(fake.calls).toContain('warmup on b1@inst.test');
+    } finally {
+      fake.setWarmup = sticky;
+    }
+  });
+});
+
+describe('Instantly actions on a selection', () => {
+  it('reconnect clears the error, resumes a gateway pause, restarts warmup; skips mailboxes dead on the gateway', async () => {
+    const { syncInstantly, instantlyAction } = await import('../instantly/sync.js');
+    await seed('r1', 'r1@inst.test');
+    await seed('r2', 'r2@inst.test', 'auth_error');
+    await seed('r3', 'r3@inst.test');
+    fake.add('r1@inst.test', { status: -1, warmup_status: -1 });
+    fake.add('r2@inst.test');
+    fake.add('r3@inst.test');
+    fake.stickyError = true;
+    await syncInstantly(orgId, Date.now()); // auto attempt 1 fails to stick; r2 gets paused
+    fake.stickyError = false;
+    fake.calls = [];
+    const res = await instantlyAction(orgId, ['r1', 'r2', 'r3'], 'reconnect');
+    expect(fake.calls).toEqual(expect.arrayContaining(['fix r1@inst.test', 'warmup on r1@inst.test']));
+    expect(fake.calls.some((c) => c.includes('r2@'))).toBe(false);
+    expect(res.find((r) => r.email === 'r1@inst.test')).toMatchObject({ ok: true });
+    expect(res.find((r) => r.email === 'r2@inst.test')).toMatchObject({ ok: false, error: expect.stringMatching(/^the gateway cannot send/) });
+    expect(res.find((r) => r.email === 'r3@inst.test')).toMatchObject({ ok: true, did: 'nothing to fix' });
+    expect((await row('r1@inst.test')).fixAttempts).toBe(0);
+    const { summarizeActions } = await import('../ui/instantly-routes.js');
+    expect(summarizeActions(res, 'reconnect').text).toMatch(/1 skipped because the mailbox itself is disconnected here \(r2@inst.test\)/);
+  });
+
+  it('a pause by hand is not lifted by the sync; resume by hand is', async () => {
+    const { syncInstantly, instantlyAction } = await import('../instantly/sync.js');
+    await seed('h1', 'h1@inst.test');
+    fake.add('h1@inst.test');
+    await syncInstantly(orgId, Date.now());
+    await instantlyAction(orgId, ['h1'], 'pause');
+    expect(fake.accounts.get('h1@inst.test')!.status).toBe(2);
+    fake.calls = [];
+    await syncInstantly(orgId, Date.now());
+    expect(fake.calls).not.toContain('resume h1@inst.test');
+    const res = await instantlyAction(orgId, ['h1'], 'resume');
+    expect(res).toEqual([{ email: 'h1@inst.test', ok: true, did: 'resumed' }]);
+    expect(fake.accounts.get('h1@inst.test')!.status).toBe(1);
+  });
+
+  it('add skips mailboxes already in Instantly; limits apply to the selection', async () => {
+    const { syncInstantly, instantlyAction } = await import('../instantly/sync.js');
+    await seed('a1', 'a1@inst.test');
+    await seed('a2', 'a2@inst.test');
+    fake.add('a2@inst.test');
+    await syncInstantly(orgId, Date.now());
+    const added = await instantlyAction(orgId, ['a1', 'a2'], 'add');
+    expect(added).toEqual(expect.arrayContaining([{ email: 'a1@inst.test', ok: true, did: 'added' }, { email: 'a2@inst.test', ok: true, did: 'already in Instantly' }]));
+    expect(fake.calls.filter((c) => c.startsWith('create'))).toEqual(['create a1@inst.test']);
+    const lim = await instantlyAction(orgId, ['a1', 'a2'], 'limits', { dailyLimit: 7 });
+    expect(lim.every((r) => r.ok)).toBe(true);
+    expect(fake.accounts.get('a1@inst.test')!.daily_limit).toBe(7);
+  });
+});
+
+describe('the Mailboxes page shows Instantly', () => {
+  it('renders the column, the menu and the dialog, never the key', async () => {
     const ejs = (await import('ejs')).default;
-    const { instantlyOverview, instantlySettingsView, missingFromInstantly } = await import('../instantly/sync.js');
-    const { INSTANTLY_STATUS, INSTANTLY_WARMUP_STATUS } = await import('../instantly/client.js');
-    const rows = instantlyOverview(orgId);
-    expect(rows.length).toBeGreaterThan(5);
-    const html = await ejs.renderFile(path.resolve('src/ui/views/instantly.ejs'), {
-      csrf: 't', page: 'instantly', orgName: 'Inst', orgId, error: null, notice: null,
-      settings: instantlySettingsView(orgId), rows, missing: missingFromInstantly(orgId), tags: [],
-      statusLabel: INSTANTLY_STATUS, warmupLabel: INSTANTLY_WARMUP_STATUS,
+    const { db, schema } = await import('../db/index.js');
+    const { eq } = await import('drizzle-orm');
+    const { mailboxesPageLocals } = await import('../ui/warmup-routes.js');
+    const org = db.select().from(schema.orgs).where(eq(schema.orgs.id, orgId)).get()!;
+    const user = db.select().from(schema.users).all()[0]!;
+    const req = { cookies: {}, query: {}, headers: {}, ip: '127.0.0.1' } as never;
+    const html = await ejs.renderFile(path.resolve('src/ui/views/mailboxes.ejs'), {
+      ...mailboxesPageLocals(req, { user, org, isSuperuser: false }),
+      connectLinks: { hub: null, google: null, microsoft: null },
     });
-    expect(html).toContain('p1@inst.test');
+    expect(html).toContain('id="dlg-instantly"');
+    expect(html).toContain('Reconnect in Instantly');
     expect(html).toContain('paused by gateway');
-    expect(html).toContain('not via gateway');
-    expect(html).not.toContain('test-key-123456'); // the key is never rendered
+    expect(html).toContain('own login');
+    expect(html).toMatch(/data-ig="error"/);
+    expect(html).not.toContain('test-key-123456');
   });
 });

@@ -34,6 +34,8 @@ export const FIX_BACKOFF_MS = [0, 15 * 60_000, 60 * 60_000, 4 * 3600_000];
 /** Recent sends looked at for "the gateway → provider path is failing". */
 const FAILURE_WINDOW_MS = 6 * 3600_000;
 const FAILURE_RUN = 3;
+/** A banned/suspended Instantly warmup is switched back on at most this often. */
+export const WARMUP_RETRY_MS = 24 * 3600_000;
 
 export type ClientFactory = (apiKey: string) => InstantlyClient;
 let clientFactory: ClientFactory = (key) => new InstantlyClient(key);
@@ -128,6 +130,7 @@ async function runPass(orgId: string, client: InstantlyClient, cfg: InstantlyCon
   const seen = new Set<string>();
   const warmupOn: string[] = [];
   const warmupOff: string[] = [];
+  const warmupRestart: string[] = [];
 
   for (const view of listed) {
     const email = view.email.toLowerCase();
@@ -209,6 +212,10 @@ async function runPass(orgId: string, client: InstantlyClient, cfg: InstantlyCon
       if (warm) {
         if (warm.enabled === 1 && view.warmup_status === 0) warmupOn.push(email);
         if (warm.enabled !== 1 && view.warmup_status === 1) warmupOff.push(email);
+        // Banned / suspended in Instantly (typically because its warmup mail
+        // bounced while the mailbox was dead): switch it back on now that the
+        // gateway can send, at most once a day.
+        if (warm.enabled === 1 && view.warmup_status < 0 && now - (row.warmupFixAt ?? 0) >= WARMUP_RETRY_MS) warmupRestart.push(email);
       }
     }
 
@@ -240,6 +247,21 @@ async function runPass(orgId: string, client: InstantlyClient, cfg: InstantlyCon
       }
     } catch (err) {
       summary.errors.push(`warmup ${on ? 'on' : 'off'} for ${list.length}: ${String(err)}`);
+    }
+  }
+
+  if (warmupRestart.length) {
+    try {
+      await client.setWarmup(warmupRestart, true);
+      for (const email of warmupRestart) {
+        const a = ours.get(email)!;
+        summary.actions.push(`${email}: warmup restarted in Instantly`);
+        db.update(schema.instantlyAccounts).set({ warmupFixAt: now, lastAction: 'warmup-restart', lastActionAt: now, updatedAt: now }).where(and(eq(schema.instantlyAccounts.orgId, orgId), eq(schema.instantlyAccounts.email, email))).run();
+        logActivity({ category: 'instantly', action: 'warmup-restart', status: 'ok', orgId, accountId: a.id, accountEmail: a.email, detail: 'Instantly showed the warmup as banned/suspended while the gateway can send; switched it back on' });
+      }
+    } catch (err) {
+      db.update(schema.instantlyAccounts).set({ warmupFixAt: now }).where(and(eq(schema.instantlyAccounts.orgId, orgId), inArray(schema.instantlyAccounts.email, warmupRestart))).run();
+      summary.errors.push(`warmup restart for ${warmupRestart.length}: ${String(err)}`);
     }
   }
 
@@ -497,4 +519,132 @@ export function instantlySettingsView(orgId: string) {
     lastError: row?.lastError ?? null,
     options: { autoPause: cfg.autoPause, autoReconnect: cfg.autoReconnect, manageWarmup: cfg.manageWarmup, manageLimits: cfg.manageLimits },
   };
+}
+
+// ---------------------------------------------------------------------------
+// Actions on a selection of gateway mailboxes (the Mailboxes page and the API)
+
+export type InstantlyAction = 'add' | 'reconnect' | 'pause' | 'resume' | 'limits';
+export interface ActionResult {
+  email: string;
+  ok: boolean;
+  error?: string;
+  /** What was done, when something was. */
+  did?: string;
+}
+
+/**
+ * Run one Instantly action on these gateway mailboxes.
+ * - reconnect: clear Instantly's error (mark fixed), resume what the gateway
+ *   paused, switch a banned warmup back on. Refused while the gateway itself
+ *   cannot send: that has to be fixed on the gateway first.
+ * - pause / resume: by hand. A hand pause is never lifted by the sync; a
+ *   resume is refused while the gateway cannot send (the sync would pause it
+ *   again within minutes).
+ * - add: create the mailbox in Instantly with its gateway login.
+ * - limits: as setLimits.
+ */
+export async function instantlyAction(
+  orgId: string,
+  accountIds: string[],
+  action: InstantlyAction,
+  opts: LimitsInput = {},
+): Promise<ActionResult[]> {
+  const ctx = instantlyClientFor(orgId);
+  if (!ctx) throw new Error('Instantly is not connected for this workspace');
+  const accounts = db
+    .select()
+    .from(schema.accounts)
+    .where(and(eq(schema.accounts.orgId, orgId), inArray(schema.accounts.id, accountIds.length ? accountIds : ['-'])))
+    .all();
+  const rows = new Map(
+    db.select().from(schema.instantlyAccounts).where(eq(schema.instantlyAccounts.orgId, orgId)).all().map((r) => [r.email, r]),
+  );
+
+  if (action === 'add') {
+    const missing = accounts.filter((a) => !rows.has(a.email.toLowerCase()));
+    const already: ActionResult[] = accounts.filter((a) => rows.has(a.email.toLowerCase())).map((a) => ({ email: a.email, ok: true, did: 'already in Instantly' }));
+    const added = await addToInstantly(orgId, missing.map((a) => a.id), { dailyLimit: opts.dailyLimit ?? undefined, sendingGap: opts.sendingGap ?? undefined });
+    await syncInstantly(orgId).catch(() => null);
+    return [...added.map((r) => ({ ...r, did: r.ok ? 'added' : undefined })), ...already];
+  }
+
+  const emails = [...new Set(accounts.map((a) => a.email.toLowerCase()))];
+  if (action === 'limits') return setLimits(orgId, emails.filter((e) => rows.has(e)), opts).then((r) => [
+    ...r.map((x) => ({ ...x, did: x.ok ? 'sending volume set' : undefined })),
+    ...emails.filter((e) => !rows.has(e)).map((email) => ({ email, ok: false, error: 'Not in Instantly' })),
+  ]);
+
+  const ours = accountsByEmail(orgId);
+  const now = Date.now();
+  const out: ActionResult[] = [];
+  for (const email of emails) {
+    const row = rows.get(email);
+    const account = ours.get(email)!;
+    if (!row) {
+      out.push({ email, ok: false, error: 'Not in Instantly' });
+      continue;
+    }
+    if (row.providerCode !== PROVIDER_CUSTOM) {
+      out.push({ email, ok: false, error: 'Connected in Instantly with its own login, not through the gateway' });
+      continue;
+    }
+    const log = (act: string, detail: string) =>
+      logActivity({ category: 'instantly', action: act, status: 'ok', orgId, accountId: account.id, accountEmail: account.email, detail: `${detail} (by hand)` });
+    const health = gatewayHealth(account, now);
+    try {
+      if (action === 'pause') {
+        if (row.status === 2) {
+          setRow(row.id, { pausedByUs: 0, pauseReason: null });
+          out.push({ email, ok: true, did: 'already paused; now left paused until resumed by hand' });
+          continue;
+        }
+        await ctx.client.pause(email);
+        setRow(row.id, { status: 2, pausedByUs: 0, pauseReason: null, lastAction: 'pause', lastActionAt: now, lastError: null, updatedAt: now });
+        log('pause', 'paused in Instantly');
+        out.push({ email, ok: true, did: 'paused' });
+        continue;
+      }
+      if (!health.ok && ctx.cfg.autoPause) {
+        out.push({ email, ok: false, error: `the gateway cannot send for it: ${health.reason}` });
+        continue;
+      }
+      const done: string[] = [];
+      if (action === 'resume' || action === 'reconnect') {
+        if (row.status === 2 && (action === 'resume' || row.pausedByUs)) {
+          const after = await ctx.client.resume(email);
+          setRow(row.id, { status: after.status ?? 1, pausedByUs: 0, pauseReason: null, lastError: null });
+          done.push('resumed');
+        }
+      }
+      if (action === 'reconnect') {
+        if (row.status !== null && row.status < 0) {
+          const after = await ctx.client.markFixed(email);
+          setRow(row.id, { status: after.status ?? 1, lastError: null });
+          done.push(`error "${INSTANTLY_STATUS[row.status] ?? row.status}" cleared`);
+        }
+        setRow(row.id, { fixAttempts: 0, needsAttention: null, lastFixAt: now });
+        if ((row.warmupStatus ?? 0) < 0) {
+          await ctx.client.setWarmup([email], true);
+          setRow(row.id, { warmupFixAt: now });
+          done.push('warmup switched back on');
+        }
+      }
+      if (done.length) {
+        setRow(row.id, { lastAction: action, lastActionAt: now, updatedAt: now });
+        log(action, done.join(', '));
+      }
+      out.push({ email, ok: true, did: done.length ? done.join(', ') : 'nothing to fix' });
+    } catch (err) {
+      const msg = String(err instanceof Error ? err.message : err).slice(0, 300);
+      setRow(row.id, { lastError: msg, updatedAt: now });
+      out.push({ email, ok: false, error: msg });
+    }
+  }
+  return out;
+}
+
+/** Instantly's view of each gateway mailbox, keyed by gateway account id. */
+export function instantlyByAccount(orgId: string): Map<string, ReturnType<typeof instantlyOverview>[number]> {
+  return new Map(instantlyOverview(orgId).filter((r) => r.accountId).map((r) => [r.accountId!, r]));
 }

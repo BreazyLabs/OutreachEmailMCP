@@ -10,6 +10,7 @@ import { orgOf, requireScope } from './plugin.js';
 import {
   addToInstantly,
   emailsWithTag,
+  instantlyAction,
   instantlyOverview,
   instantlySettingsView,
   missingFromInstantly,
@@ -45,6 +46,15 @@ const addSchema = z
     accountIds: z.array(z.string()).min(1).max(500),
     dailyLimit: z.number().int().min(1).max(10_000).optional(),
     sendingGap: z.number().int().min(0).max(1440).optional(),
+  })
+  .strict();
+
+const actionSchema = z
+  .object({
+    action: z.enum(['reconnect', 'pause', 'resume', 'add', 'limits']),
+    accountIds: z.array(z.string()).min(1).max(1000),
+    dailyLimit: z.number().int().min(0).max(10_000).nullable().optional(),
+    sendingGap: z.number().int().min(0).max(1440).nullable().optional(),
   })
   .strict();
 
@@ -126,6 +136,18 @@ export function registerInstantlyRoutes(app: FastifyInstance): void {
       const results = await addToInstantly(orgId, body.data.accountIds, body.data);
       await syncInstantly(orgId).catch(() => null);
       return { results };
+    } catch (err) {
+      return reply.code(409).send({ error: String(err instanceof Error ? err.message : err) });
+    }
+  });
+
+  // One action on a selection of gateway mailboxes, as the Mailboxes page's Instantly menu.
+  app.post('/instantly/actions', async (req, reply) => {
+    if (!requireScope(req, reply, 'accounts')) return;
+    const body = actionSchema.safeParse(req.body ?? {});
+    if (!body.success) return reply.code(400).send({ error: body.error.issues[0]?.message ?? 'Invalid body' });
+    try {
+      return { results: await instantlyAction(orgOf(req), body.data.accountIds, body.data.action, body.data) };
     } catch (err) {
       return reply.code(409).send({ error: String(err instanceof Error ? err.message : err) });
     }

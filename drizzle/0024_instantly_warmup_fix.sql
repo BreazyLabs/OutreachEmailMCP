@@ -1,0 +1,1 @@
+ALTER TABLE `instantly_accounts` ADD `warmup_fix_at` integer;

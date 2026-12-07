@@ -12,6 +12,25 @@
   const dnsUnchecked = overview.accounts.filter((a) => a.dns.verdict === 'unchecked');
   const needsAttention = overview.accounts.filter((a) => a.accountStatus !== 'active');
   const mix = overview.content.mix; const totalMix = mix.llm + mix.template;
+  // Instantly, when connected: one cell per mailbox plus a filter key.
+  const ig = instantly; const igOn = ig.settings.connected;
+  const igView = (a) => {
+    const r = ig.rows[a.accountId];
+    if (!r) return { key: 'none', label: a.accountStatus === 'active' ? 'not added' : '—', cls: 'off', notes: [] };
+    if (!r.throughGateway) return { key: 'direct', label: 'own login', cls: 'off', notes: ['Connected in Instantly with its own Google/Microsoft login, not through the gateway: not managed from here.'], r };
+    const notes = [];
+    let key = 'ok', cls = 'active', label = ig.statusLabel[r.status] || '—';
+    if (r.status === 2) { key = r.pausedByUs ? 'paused_gw' : 'paused'; cls = 'paused'; }
+    if (r.status < 0) { key = 'error'; cls = 'failed'; if (r.statusMessage) notes.push(r.statusMessage); }
+    if (r.pausedByUs) { label = 'paused by gateway'; notes.push(a.accountStatus !== 'active' ? 'Resumes by itself once the mailbox is reconnected here.' : (r.pauseReason || '')); }
+    if (r.needsAttention) { key = 'error'; notes.push(r.needsAttention); }
+    if (r.warmupStatus < 0 && key === 'ok') key = 'warmup_bad';
+    if (r.lastError) notes.push('Last Instantly call failed: ' + r.lastError);
+    return { key, label, cls, notes: notes.filter(Boolean), r };
+  };
+  const igViews = igOn ? Object.fromEntries(overview.accounts.map((a) => [a.accountId, igView(a)])) : {};
+  const igCount = (k) => Object.values(igViews).filter((v) => v.key === k).length;
+  const igWarmBad = Object.values(igViews).filter((v) => v.r && v.r.throughGateway && v.r.warmupStatus < 0).length;
 %>
 <style>
   .toolbar { display:flex; gap:0.5rem; align-items:center; flex-wrap:wrap; margin:0 0 0.6rem; }
@@ -53,6 +72,7 @@
     <% if (microsoftEnabled) { %><a class="btn" href="/auth/microsoft/start">+ Microsoft</a><% } %>
     <% if (!googleEnabled && !microsoftEnabled) { %><span class="muted">No OAuth providers configured — set GOOGLE_CLIENT_ID/SECRET or MICROSOFT_CLIENT_ID/SECRET</span><% } %>
     <% if (connectLinks.hub) { %><button type="button" class="ghost" data-open="dlg-onboard">Onboarding link</button><% } %>
+    <button type="button" class="ghost" data-open="dlg-instantly" title="<%= igOn ? (ig.settings.lastError ? 'Last Instantly sync had errors' : 'Instantly connected') : 'Connect Instantly' %>"><% if (igOn) { %><span class="health <%= ig.settings.lastError ? 'at_risk' : 'healthy' %>"><span class="dot"></span></span><% } %>Instantly</button>
     <% if (overview.accounts.length > 0) { %><button type="button" class="ghost" data-open="dlg-workspace">Workspace settings</button><% } %>
   </div>
 </div>
@@ -112,6 +132,19 @@
 <% } %>
 <% } %>
 
+<% if (igOn && (igCount('paused_gw') || igCount('error') || igWarmBad)) { %>
+<div class="alert error" style="display:flex; gap:0.8rem; align-items:center; flex-wrap:wrap">
+  <span style="flex:1; min-width:280px"><strong>Instantly:</strong>
+    <% const parts = []; %>
+    <% if (igCount('paused_gw')) parts.push(`${igCount('paused_gw')} paused there because the mailbox is disconnected here. Reconnect each one with its Google/Microsoft login (or the onboarding link); Instantly resumes by itself`); %>
+    <% if (igCount('error')) parts.push(`${igCount('error')} show an error in Instantly that automatic reconnects did not clear`); %>
+    <% if (igWarmBad) parts.push(`${igWarmBad} have their Instantly warmup banned or suspended. It is switched back on once a day while the gateway can send`); %>
+    <%= parts.join(' · ') %>.
+  </span>
+  <button type="button" class="secondary" data-igfilter="problem">Show them</button>
+</div>
+<% } %>
+
 <form method="post" action="/ui/warmup/bulk" id="bulk">
   <input type="hidden" name="_csrf" value="<%= csrf %>">
   <div class="card">
@@ -125,6 +158,7 @@
       <select id="f-provider"><option value="">Any provider</option><option value="google">Gmail</option><option value="microsoft">Microsoft</option></select>
       <select id="f-domain"><option value="">Any domain</option><% for (const d of domains) { %><option value="<%= d %>"><%= d %></option><% } %></select>
       <select id="f-tag"><option value="">Any tag</option><% for (const tg of tags) { %><option value="<%= tg.tag.toLowerCase() %>"><%= tg.tag %> (<%= tg.count %>)</option><% } %><option value="-">Untagged</option></select>
+      <% if (igOn) { %><select id="f-instantly"><option value="">Instantly: any</option><option value="problem">Instantly: needs action</option><option value="ok">Instantly: active</option><option value="paused_gw">Instantly: paused by gateway</option><option value="paused">Instantly: paused by hand</option><option value="error">Instantly: error</option><option value="warmup_bad">Instantly: warmup banned</option><option value="none">Not in Instantly</option><option value="direct">Instantly: own login</option></select><% } %>
       <div class="sel">
         <span class="muted" id="visible-count"></span>
         <button type="button" class="secondary" data-sel="all">Select shown</button>
@@ -149,6 +183,19 @@
             <button type="submit" name="action" value="disable" data-confirm="Disable warmup for {n} mailbox(es)? Pending conversations are dropped; history is kept.">Disable<small>Leave the pool</small></button>
           </div>
         </details>
+        <% if (igOn) { %>
+        <details class="menu">
+          <summary>Instantly</summary>
+          <div class="items">
+            <button type="submit" formaction="/ui/instantly/bulk" name="action" value="reconnect">Reconnect in Instantly<small>Clear Instantly's error, resume what the gateway paused, switch a banned warmup back on. Mailboxes disconnected here are skipped: reconnect those first</small></button>
+            <button type="button" data-open="dlg-ivolume">Sending volume…<small>Daily limit and gap between emails, kept in place</small></button>
+            <button type="submit" formaction="/ui/instantly/bulk" name="action" value="add">Add to Instantly<small>With the gateway login; ones already there are left alone</small></button>
+            <hr>
+            <button type="submit" formaction="/ui/instantly/bulk" name="action" value="resume">Resume in Instantly<small>Lift a pause, also one made by hand</small></button>
+            <button type="submit" formaction="/ui/instantly/bulk" name="action" value="pause" data-confirm="Pause {n} mailbox(es) in Instantly? They stay paused until you resume them; the sync will not.">Pause in Instantly<small>Stays paused until resumed by hand</small></button>
+          </div>
+        </details>
+        <% } %>
         <button type="button" class="ghost" data-open="dlg-settings">Settings</button>
         <button type="button" class="ghost" data-open="dlg-tags">Tags</button>
         <button type="button" class="ghost" data-open="dlg-names">Names</button>
@@ -169,6 +216,7 @@
         <th class="sortable" data-key="dns" title="SPF, DKIM, DMARC and MX of the sending domain — capital = present, checked every 6 hours">DNS</th>
         <th>Trend 14d</th>
         <th class="sortable num" data-key="inbox">Inbox 7d</th>
+        <% if (igOn) { %><th class="sortable" data-key="ig" title="The mailbox in Instantly: status, warmup there, daily limit / gap">Instantly</th><% } %>
       </tr>
       </thead>
       <tbody>
@@ -179,7 +227,8 @@
           data-tags="<%= a.tags.map((x) => x.toLowerCase()).join('|') %>"
           data-s-email="<%= a.email %>" data-s-health="<%= h.score === null ? -1 : h.score %>" data-s-state="<%= a.state %>"
           data-s-inbox="<%= a.inboxRate7d === null ? -1 : a.inboxRate7d %>"
-          data-s-dns="<%= { ok: 3, warn: 2, bad: 1, unchecked: 0 }[a.dns.verdict] %>">
+          data-s-dns="<%= { ok: 3, warn: 2, bad: 1, unchecked: 0 }[a.dns.verdict] %>"
+          <% if (igOn) { const v = igViews[a.accountId]; %>data-ig="<%= v.key %>" data-s-ig="<%= { error: 0, paused_gw: 1, warmup_bad: 2, paused: 3, ok: 4, direct: 5, none: 6 }[v.key] %>"<% } %>>
         <td><input type="checkbox" name="accountIds" value="<%= a.accountId %>" class="rowcheck"></td>
         <td>
           <a href="/ui/accounts/<%= a.accountId %>"><%= a.email %></a>
@@ -206,6 +255,14 @@
         <td class="num"><span class="rate <%= a.inboxRate7d === null ? '' : a.inboxRate7d >= 90 ? 'good' : a.inboxRate7d >= 75 ? 'warn' : 'bad' %>"><%= fmtPct(a.inboxRate7d) %></span>
           <% const placed = a.placement7d.inbox + a.placement7d.category + a.placement7d.spam + a.placement7d.missing; %>
           <% if (placed) { %><span class="muted">(<%= a.placement7d.inbox + a.placement7d.category %>/<%= placed %>)</span><% } %></td>
+        <% if (igOn) { const v = igViews[a.accountId]; const r = v.r; %>
+        <td>
+          <span class="badge <%= v.cls %>"><%= v.label %></span>
+          <% if (r && r.throughGateway && r.warmupStatus < 0) { %><span class="badge failed" title="Instantly's warmup for this mailbox">warmup <%= (ig.warmupLabel[r.warmupStatus] || '').toLowerCase() %></span><% } %>
+          <% if (r && r.throughGateway) { %><div class="mini"><%= r.dailyLimit ?? '—' %>/day<% if (r.desiredDailyLimit != null && r.desiredDailyLimit !== r.dailyLimit) { %> → <%= r.desiredDailyLimit %><% } %> · gap <%= r.sendingGap ?? '—' %>m<% if (r.desiredDailyLimit != null || r.desiredSendingGap != null) { %> <span title="Sending volume is kept as set here">●</span><% } %><% if (r.warmupStatus === 1) { %> · warmup on<% } %></div><% } %>
+          <% if (v.notes.length) { %><div class="reasons"><%= v.notes[0] %></div><% } %>
+        </td>
+        <% } %>
       </tr>
       <% } %>
       </tbody>
@@ -312,9 +369,65 @@
       <footer><span class="left">Missing names? Use <b>Names</b> on the same selection first.</span><button type="button" class="secondary" data-close>Close</button></footer>
     </div>
   </dialog>
+  <% if (igOn) { %>
+  <dialog class="modal" id="dlg-ivolume">
+    <div class="dlg">
+      <header><div><h2>Sending volume in Instantly</h2><div class="who" data-who></div></div><button type="button" class="x" data-close aria-label="Close">×</button></header>
+      <div class="body">
+        <p class="muted" style="margin:0 0 0.8rem">Set in Instantly right away and put back by the sync if someone changes it there. Empty leaves a value as it is; <code>-</code> stops managing it (Instantly keeps whatever it has).</p>
+        <div class="row" style="align-items:flex-end">
+          <div class="field" style="margin:0"><label for="ig_daily">Daily limit</label><input id="ig_daily" name="ig_daily" placeholder="e.g. 30" style="width:140px" autocomplete="off"></div>
+          <div class="field" style="margin:0"><label for="ig_gap">Gap between emails (minutes)</label><input id="ig_gap" name="ig_gap" placeholder="e.g. 10" style="width:140px" autocomplete="off"></div>
+        </div>
+      </div>
+      <footer><button type="button" class="secondary" data-close>Cancel</button><button type="submit" formaction="/ui/instantly/bulk" name="action" value="limits">Apply to selected</button></footer>
+    </div>
+  </dialog>
+  <% } %>
 </form>
 
 <%# ---- workspace-level dialogs (own forms) ---- %>
+<dialog class="slide" id="dlg-instantly">
+  <div class="dlg">
+    <header><div><h2>Instantly</h2><div class="who">Keeps every mailbox Instantly reaches through the gateway in step with it. The Instantly column and the <b>Instantly</b> menu on a selection show and act on each mailbox.</div></div><button type="button" class="x" data-close aria-label="Close">×</button></header>
+    <div class="body">
+      <% if (igOn) { %>
+      <div class="note <%= ig.settings.lastError ? 'bad' : 'ok' %>">
+        <%= ig.settings.lastError ? 'The last sync had errors: ' + ig.settings.lastError : 'Connected.' %>
+        Last good sync <%= ig.settings.verifiedAt ? new Date(ig.settings.verifiedAt).toLocaleString() : 'never' %>; it runs every 5 minutes.
+      </div>
+      <% } %>
+      <form method="post" action="/ui/instantly/settings" id="ig-settings">
+        <input type="hidden" name="_csrf" value="<%= csrf %>">
+        <div class="field">
+          <label for="ig-apiKey">API key (Instantly → Settings → Integrations → API, v2, scope <code>all:all</code> or <code>accounts:all</code>)</label>
+          <input id="ig-apiKey" name="apiKey" type="password" autocomplete="off" placeholder="<%= igOn ? ig.settings.apiKeyMasked + ' (leave empty to keep)' : 'Paste the API key' %>">
+        </div>
+        <% const o = ig.settings.options; %>
+        <div style="display:grid; gap:0.45rem; font-size:0.9rem">
+          <label><input type="checkbox" name="autoPause" value="1" <%= o.autoPause ? 'checked' : '' %>> Pause a mailbox in Instantly while the gateway cannot send for it, and resume it after</label>
+          <label><input type="checkbox" name="autoReconnect" value="1" <%= o.autoReconnect ? 'checked' : '' %>> Reconnect a mailbox Instantly shows as broken when it works here (after 15 min, 1 h, 4 h; then it is flagged)</label>
+          <label><input type="checkbox" name="manageWarmup" value="1" <%= o.manageWarmup ? 'checked' : '' %>> Turn Instantly's warmup on and off with the gateway's, and switch a banned one back on once a day</label>
+          <label><input type="checkbox" name="manageLimits" value="1" <%= o.manageLimits ? 'checked' : '' %>> Keep the daily limit and gap set here</label>
+        </div>
+      </form>
+    </div>
+    <footer>
+      <% if (igOn) { %>
+      <form method="post" action="/ui/instantly/remove" data-confirm="Disconnect Instantly? Nothing changes in Instantly itself." style="margin-right:auto">
+        <input type="hidden" name="_csrf" value="<%= csrf %>">
+        <button class="secondary" type="submit" style="color:var(--err)">Disconnect</button>
+      </form>
+      <form method="post" action="/ui/instantly/sync" style="margin:0">
+        <input type="hidden" name="_csrf" value="<%= csrf %>">
+        <button class="secondary" type="submit">Sync now</button>
+      </form>
+      <% } %>
+      <button type="button" class="secondary" data-close>Close</button>
+      <button type="submit" form="ig-settings"><%= igOn ? 'Save' : 'Connect' %></button>
+    </footer>
+  </div>
+</dialog>
 <dialog class="slide" id="dlg-workspace">
   <form method="post" action="/ui/warmup/defaults" class="dlg">
     <input type="hidden" name="_csrf" value="<%= csrf %>">
@@ -433,6 +546,7 @@
     if (!confirm(el.dataset.confirm.replace('{n}', selectedIds().length))) { e.preventDefault(); e.stopImmediatePropagation(); }
   }));
   if (location.hash === '#defaults' || location.hash === '#workspace') { const d = document.getElementById('dlg-workspace'); if (d) d.showModal(); }
+  if (location.hash === '#instantly') { const d = document.getElementById('dlg-instantly'); if (d) d.showModal(); }
   if (!table) return;
 
   const q = document.getElementById('q');
@@ -441,6 +555,7 @@
   const fProvider = document.getElementById('f-provider');
   const fDomain = document.getElementById('f-domain');
   const fTag = document.getElementById('f-tag');
+  const fIg = document.getElementById('f-instantly');
   const selCount = document.getElementById('sel-count');
   const visibleCount = document.getElementById('visible-count');
   const checkVisible = document.getElementById('check-visible');
@@ -448,7 +563,7 @@
 
   function applyFilters() {
     const text = q.value.trim().toLowerCase();
-    const st = fState.value, he = fHealth.value, pr = fProvider.value, dom = fDomain.value, tg = fTag.value;
+    const st = fState.value, he = fHealth.value, pr = fProvider.value, dom = fDomain.value, tg = fTag.value, ig = fIg ? fIg.value : '';
     for (const r of rows) {
       const d = r.dataset;
       const tagsOf = d.tags ? d.tags.split('|') : [];
@@ -462,6 +577,8 @@
       if (dom && d.domain !== dom) show = false;
       if (tg === '-' && tagsOf.length) show = false;
       else if (tg && tg !== '-' && !tagsOf.includes(tg)) show = false;
+      if (ig === 'problem' && !['paused_gw', 'error', 'warmup_bad'].includes(d.ig)) show = false;
+      else if (ig && ig !== 'problem' && d.ig !== ig) show = false;
       r.classList.toggle('hidden', !show);
     }
     updateCounts();
@@ -490,6 +607,7 @@
     if (id === 'dlg-details') renderDetails(list);
     if (id === 'dlg-tags') renderTags(list);
     if (id === 'dlg-names') document.getElementById('sel-names').innerHTML = namesNote(list);
+    if (id === 'dlg-ivolume') { /* who line only */ }
     if (id === 'dlg-export') document.getElementById('sel-export-names').innerHTML = namesNote(list);
   }
 
@@ -606,7 +724,13 @@
   }
 
   // ---- wiring ------------------------------------------------------------
-  [q, fState, fHealth, fProvider, fDomain, fTag].forEach((el) => el.addEventListener('input', applyFilters));
+  [q, fState, fHealth, fProvider, fDomain, fTag, fIg].filter(Boolean).forEach((el) => el.addEventListener('input', applyFilters));
+  document.querySelectorAll('[data-igfilter]').forEach((b) => b.addEventListener('click', () => {
+    if (!fIg) return;
+    fIg.value = b.dataset.igfilter;
+    applyFilters();
+    table.scrollIntoView({ block: 'start', behavior: 'smooth' });
+  }));
   document.addEventListener('click', (e) => {
     const tag = e.target.closest('.tag');
     if (!tag) return;
@@ -616,8 +740,9 @@
     applyFilters();
     table.scrollIntoView({ block: 'start', behavior: 'smooth' });
   });
-  const warmMenu = document.getElementById('warm-menu');
-  document.addEventListener('click', (e) => { if (warmMenu && warmMenu.open && !warmMenu.contains(e.target)) warmMenu.open = false; });
+  const menus = Array.from(document.querySelectorAll('details.menu'));
+  document.addEventListener('click', (e) => { for (const m of menus) if (m.open && !m.contains(e.target)) m.open = false; });
+  menus.forEach((m) => m.querySelectorAll('[data-open]').forEach((b) => b.addEventListener('click', () => { m.open = false; })));
   document.querySelectorAll('[data-sel]').forEach((b) => b.addEventListener('click', () => {
     const mode = b.dataset.sel;
     for (const r of visibleRows()) {

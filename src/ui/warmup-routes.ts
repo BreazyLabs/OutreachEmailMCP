@@ -32,6 +32,8 @@ import { accountsMissingNames, refreshAccountProfiles } from '../accounts/profil
 import { deleteAccount } from '../accounts/delete.js';
 import { sendTestEmails, isAddress } from '../accounts/test-send.js';
 import { SEQUENCER_LABELS } from '../export/accounts-csv.js';
+import { instantlyByAccount, instantlySettingsView, syncInstantly } from '../instantly/sync.js';
+import { INSTANTLY_STATUS, INSTANTLY_WARMUP_STATUS } from '../instantly/client.js';
 import type { SessionContext } from './session.js';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 
@@ -49,6 +51,8 @@ export function mailboxesPageLocals(req: FastifyRequest, session: SessionContext
   const sparks = Object.fromEntries(
     overview.accounts.map((a) => [a.accountId, a.enabled ? sparklineSvg(overview.sparks[a.accountId] ?? []) : '']),
   );
+  const instantlySettings = instantlySettingsView(session.org.id);
+  const instantlyRows = instantlySettings.connected ? instantlyByAccount(session.org.id) : new Map();
   const domains = [...new Set(overview.accounts.map((a) => a.email.split('@')[1] ?? ''))].sort();
   return {
     ...baseLocals(req, session),
@@ -61,6 +65,12 @@ export function mailboxesPageLocals(req: FastifyRequest, session: SessionContext
     domains,
     tags: orgTagCounts(session.org.id),
     missingNames: accountsMissingNames(session.org.id),
+    instantly: {
+      settings: instantlySettings,
+      rows: Object.fromEntries(instantlyRows),
+      statusLabel: INSTANTLY_STATUS,
+      warmupLabel: INSTANTLY_WARMUP_STATUS,
+    },
     sequencers: SEQUENCER_LABELS,
     chart: placementChartSvg(overview.daily, 30),
     chartLegend: CHART_LEGEND,
@@ -208,6 +218,8 @@ export function registerWarmupUiRoutes(app: FastifyInstance): void {
         tags,
         names,
       });
+      // Instantly's warmup follows the gateway's: push the change now, not at the next 5-minute pass.
+      if (action === 'enable' || action === 'disable') void syncInstantly(session.org.id).catch(() => null);
       const failed = results.filter((r) => !r.ok);
       const verb =
         action === 'enable' ? 'enabled' : action === 'disable' ? 'disabled' : action === 'pause' ? 'paused' : action === 'resume' ? 'resumed' : action === 'tags' ? 'retagged' : action === 'names' ? 'renamed' : 'updated';

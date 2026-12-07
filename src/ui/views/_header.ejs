@@ -279,7 +279,6 @@
     { group: 'Outreach', items: [
       { href: '/ui', label: 'Mailboxes', icon: 'mail', on: cur === 'dashboard' || cur === 'account' },
       { href: '/ui/domains', label: 'Domains', icon: 'globe', on: cur === 'domains' },
-      { href: '/ui/instantly', label: 'Instantly', icon: 'zap', on: cur === 'instantly' },
     ] },
     { group: 'Monitor', items: [
       { href: '/ui/sendlog', label: 'Send log', icon: 'send', on: cur === 'sendlog' },
@@ -293,7 +292,7 @@
   if (typeof saasMode !== 'undefined' && saasMode) nav.push({ group: 'Account', items: [{ href: '/ui/billing', label: 'Billing', icon: 'card', on: cur === 'billing' }] });
   const wsName = typeof orgName !== 'undefined' && orgName ? orgName : 'Workspace';
 %>
-<body class="<%= cur === 'dashboard' || cur === 'account' || cur === 'domains' || cur === 'instantly' ? 'wide' : '' %>">
+<body class="<%= cur === 'dashboard' || cur === 'account' || cur === 'domains' ? 'wide' : '' %>">
 <% if (shell) { %>
 <div class="app">
   <aside class="sidebar" id="sidebar">

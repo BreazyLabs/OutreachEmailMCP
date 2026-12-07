@@ -169,6 +169,13 @@
       "when": 1796636511310,
       "tag": "0023_instantly_accounts",
       "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "6",
+      "when": 1796642698569,
+      "tag": "0024_instantly_warmup_fix",
+      "breakpoints": true
     }
   ]
 }

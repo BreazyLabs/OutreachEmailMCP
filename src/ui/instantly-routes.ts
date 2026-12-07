@@ -1,32 +1,31 @@
 /**
- * Instantly page: connect the workspace's Instantly account, see each
- * mailbox on both sides, set sending volume, add missing mailboxes.
+ * Instantly on the Mailboxes page: the connection lives in a dialog there,
+ * the per-mailbox actions in the selection bar. These routes back both and
+ * send the browser back to the Mailboxes page.
  */
 
 import type { FastifyInstance } from 'fastify';
-import { guard, guardPost, baseLocals } from './helpers.js';
+import { guard, guardPost } from './helpers.js';
 import {
-  addToInstantly,
-  emailsWithTag,
-  instantlyOverview,
+  instantlyAction,
   instantlySettingsView,
-  missingFromInstantly,
   removeInstantly,
   saveInstantlySettings,
-  setLimits,
   syncInstantly,
+  type ActionResult,
+  type InstantlyAction,
 } from '../instantly/sync.js';
-import { INSTANTLY_STATUS, INSTANTLY_WARMUP_STATUS } from '../instantly/client.js';
 
 type Body = Record<string, unknown>;
-const PAGE = '/ui/instantly';
+const PAGE = '/ui';
 const str = (v: unknown) => (v === undefined || v === null ? '' : String(v)).trim();
 const list = (v: unknown): string[] => (v === undefined || v === null ? [] : Array.isArray(v) ? v.map(String) : [String(v)]);
-const back = (kind: 'notice' | 'error', text: string) => `${PAGE}?${kind}=${encodeURIComponent(text.slice(0, 600))}`;
+const back = (kind: 'notice' | 'error', text: string, anchor = '') => `${PAGE}?${kind}=${encodeURIComponent(text.slice(0, 600))}${anchor}`;
 const errText = (err: unknown) => String(err instanceof Error ? err.message : err);
+const ACTIONS: InstantlyAction[] = ['add', 'reconnect', 'pause', 'resume', 'limits'];
 
 /** "" = leave as is; "-" = stop managing; a number = set it. */
-function limitField(v: unknown, max: number): number | null | undefined {
+export function limitField(v: unknown, max: number): number | null | undefined {
   const s = str(v);
   if (!s) return undefined;
   if (s === '-') return null;
@@ -35,32 +34,36 @@ function limitField(v: unknown, max: number): number | null | undefined {
   return n;
 }
 
-function summarize(results: { email: string; ok: boolean; error?: string }[], verb: string): { kind: 'notice' | 'error'; text: string } {
-  const ok = results.filter((r) => r.ok).length;
+const VERB: Record<InstantlyAction, string> = {
+  add: 'added to Instantly',
+  reconnect: 'checked in Instantly',
+  pause: 'paused in Instantly',
+  resume: 'resumed in Instantly',
+  limits: 'given a new sending volume in Instantly',
+};
+
+export function summarizeActions(results: ActionResult[], action: InstantlyAction): { kind: 'notice' | 'error'; text: string } {
+  const ok = results.filter((r) => r.ok);
   const bad = results.filter((r) => !r.ok);
-  return {
-    kind: bad.length && !ok ? 'error' : 'notice',
-    text: `${ok} mailbox${ok === 1 ? '' : 'es'} ${verb}.${bad.length ? ` ${bad.length} failed — ${bad[0]!.email}: ${bad[0]!.error}` : ''}`,
-  };
+  const parts = [`${ok.length} mailbox${ok.length === 1 ? '' : 'es'} ${VERB[action]}`];
+  if (action === 'reconnect' && ok.length) {
+    const fixed = ok.filter((r) => r.did && r.did !== 'nothing to fix');
+    parts[0] = fixed.length ? `${fixed.length} fixed in Instantly (${fixed.slice(0, 3).map((r) => `${r.email}: ${r.did}`).join('; ')}${fixed.length > 3 ? '…' : ''})` : `${ok.length} already fine in Instantly`;
+  }
+  if (bad.length) {
+    const gatewayDown = bad.filter((r) => (r.error ?? '').startsWith('the gateway cannot send'));
+    const other = bad.filter((r) => !gatewayDown.includes(r));
+    if (gatewayDown.length) parts.push(`${gatewayDown.length} skipped because the mailbox itself is disconnected here (${gatewayDown.slice(0, 3).map((r) => r.email).join(', ')}${gatewayDown.length > 3 ? '…' : ''}): reconnect it with its Google/Microsoft login first, Instantly then follows by itself`);
+    if (other.length) parts.push(`${other.length} failed — ${other[0]!.email}: ${other[0]!.error}`);
+  }
+  return { kind: bad.length && !ok.length ? 'error' : 'notice', text: parts.join('. ') + '.' };
 }
 
 export function registerInstantlyUiRoutes(app: FastifyInstance): void {
+  // The Instantly page merged into the Mailboxes page; old links open its dialog.
   app.get('/ui/instantly', async (req, reply) => {
-    const session = guard(req, reply);
-    if (!session) return;
-    const orgId = session.org.id;
-    const settings = instantlySettingsView(orgId);
-    const rows = settings.connected ? instantlyOverview(orgId) : [];
-    return reply.view('instantly.ejs', {
-      ...baseLocals(req, session),
-      page: 'instantly',
-      settings,
-      rows,
-      missing: settings.connected ? missingFromInstantly(orgId) : [],
-      tags: [...new Set(rows.flatMap((r) => r.tags))].sort(),
-      statusLabel: INSTANTLY_STATUS,
-      warmupLabel: INSTANTLY_WARMUP_STATUS,
-    });
+    if (!guard(req, reply)) return;
+    return reply.redirect(`${PAGE}#instantly`);
   });
 
   app.post<{ Body: Body }>('/ui/instantly/settings', async (req, reply) => {
@@ -77,9 +80,9 @@ export function registerInstantlyUiRoutes(app: FastifyInstance): void {
         manageLimits: !!b.manageLimits,
       });
       if (first) await syncInstantly(session.org.id).catch(() => null);
-      return reply.redirect(back('notice', first ? 'Instantly connected and synced.' : 'Settings saved.'));
+      return reply.redirect(back('notice', first ? 'Instantly connected and synced: the Instantly column shows each mailbox there.' : 'Instantly settings saved.'));
     } catch (err) {
-      return reply.redirect(back('error', `Instantly: ${errText(err)}`));
+      return reply.redirect(back('error', `Instantly: ${errText(err)}`, '#instantly'));
     }
   });
 
@@ -103,35 +106,22 @@ export function registerInstantlyUiRoutes(app: FastifyInstance): void {
     }
   });
 
-  app.post<{ Body: Body }>('/ui/instantly/limits', async (req, reply) => {
-    const session = guardPost(req, reply);
-    if (!session) return;
-    const b = req.body ?? {};
-    try {
-      const dailyLimit = limitField(b.dailyLimit, 10_000);
-      const sendingGap = limitField(b.sendingGap, 1440);
-      if (dailyLimit === undefined && sendingGap === undefined) return reply.redirect(back('error', 'Enter a daily limit or a sending gap.'));
-      const tag = str(b.tag);
-      const emails = tag ? emailsWithTag(session.org.id, tag) : list(b.emails);
-      if (!emails.length) return reply.redirect(back('error', tag ? `No Instantly mailbox carries the tag "${tag}".` : 'Tick at least one mailbox.'));
-      const r = summarize(await setLimits(session.org.id, emails, { dailyLimit, sendingGap }), 'updated');
-      return reply.redirect(back(r.kind, r.text));
-    } catch (err) {
-      return reply.redirect(back('error', errText(err)));
-    }
-  });
-
-  app.post<{ Body: Body }>('/ui/instantly/add', async (req, reply) => {
+  // Selection-bar actions: the Mailboxes bulk form posts here with formaction.
+  app.post<{ Body: Body }>('/ui/instantly/bulk', async (req, reply) => {
     const session = guardPost(req, reply);
     if (!session) return;
     const b = req.body ?? {};
     const ids = list(b.accountIds);
-    if (!ids.length) return reply.redirect(back('error', 'Tick at least one mailbox to add.'));
+    const action = str(b.action) as InstantlyAction;
+    if (!ACTIONS.includes(action)) return reply.redirect(back('error', 'Unknown Instantly action.'));
+    if (!ids.length) return reply.redirect(back('error', 'Select at least one mailbox first.'));
     try {
-      const dailyLimit = limitField(b.dailyLimit, 10_000) ?? undefined;
-      const results = await addToInstantly(session.org.id, ids, { dailyLimit });
-      await syncInstantly(session.org.id).catch(() => null);
-      const r = summarize(results, 'added to Instantly');
+      const dailyLimit = limitField(b.ig_daily, 10_000);
+      const sendingGap = limitField(b.ig_gap, 1440);
+      if (action === 'limits' && dailyLimit === undefined && sendingGap === undefined) {
+        return reply.redirect(back('error', 'Enter a daily limit or a sending gap.'));
+      }
+      const r = summarizeActions(await instantlyAction(session.org.id, ids, action, { dailyLimit, sendingGap }), action);
       return reply.redirect(back(r.kind, r.text));
     } catch (err) {
       return reply.redirect(back('error', errText(err)));

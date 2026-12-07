@@ -688,6 +688,8 @@ export const instantlyAccounts = sqliteTable(
     pauseReason: text('pause_reason'),
     fixAttempts: integer('fix_attempts').notNull().default(0),
     lastFixAt: integer('last_fix_at'),
+    /** Last time the gateway tried to turn a banned/suspended Instantly warmup back on. */
+    warmupFixAt: integer('warmup_fix_at'),
     /** Something the sync cannot fix itself, for a person to look at. */
     needsAttention: text('needs_attention'),
     lastAction: text('last_action'),
