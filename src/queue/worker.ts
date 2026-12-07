@@ -11,6 +11,8 @@ import { emitSendOutcome } from './outcome-events.js';
 import { extractHeader } from '../utils/mime-headers.js';
 import type { Account } from '../db/schema.js';
 import { onWarmupJobSent, onWarmupJobFailed } from '../warmup/ledger.js';
+import { cancelAbandonedSubmissions } from './ack.js';
+import { config } from '../config.js';
 import {
   claimJobs,
   markSent,
@@ -164,7 +166,17 @@ export function startSendWorker(): () => void {
   reapStuckJobs(0); // anything 'sending' at boot is from a previous crash
   const interval = setInterval(tick, 1000);
   interval.unref();
-  const reaper = setInterval(() => reapStuckJobs(), 60_000);
+  const sweepAbandoned = () => {
+    // An SMTP session waits at most SMTP_ACK_HARD_TIMEOUT_MS; a submission
+    // still queued well past that has no client to tell "sent".
+    const cancelled = cancelAbandonedSubmissions(config.SMTP_ACK_HARD_TIMEOUT_MS + 5 * 60_000);
+    if (cancelled > 0) logger.warn({ cancelled }, 'cancelled smtp submissions nobody was waiting for');
+  };
+  sweepAbandoned();
+  const reaper = setInterval(() => {
+    reapStuckJobs();
+    sweepAbandoned();
+  }, 60_000);
   reaper.unref();
   cleanupSentRaw();
   const spoolCleaner = setInterval(() => {

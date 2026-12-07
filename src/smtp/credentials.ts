@@ -47,29 +47,56 @@ export function advertisedPorts(): { smtp: number; imap: number; implicitTls: bo
 
 // Shared by the SMTP and IMAP listeners: one proxy credential works for both.
 // Returns the owning account on success, marks the credential used.
-export function verifyProxyCredential(username: string, password: string): Account | null {
+/**
+ * Why a login was refused. `inactive` means the password is right but the
+ * mailbox cannot send or read right now (its provider grant is gone, or it
+ * was disabled): the client must hear "no" at login, because a sequencer
+ * that is let in treats every accepted message as sent.
+ */
+export type CredentialCheck =
+  | { ok: true; account: Account }
+  | { ok: false; reason: 'invalid' }
+  | { ok: false; reason: 'inactive'; account: Account; message: string };
+
+export function checkProxyCredential(username: string, password: string): CredentialCheck {
   const credential = db
     .select()
     .from(schema.smtpCredentials)
     .where(eq(schema.smtpCredentials.username, username.toLowerCase()))
     .get();
-  if (!credential || credential.revokedAt) return null;
+  if (!credential || credential.revokedAt) return { ok: false, reason: 'invalid' };
   let stored: string;
   try {
     stored = decryptSecret(credential.passwordEnc);
   } catch {
-    return null; // undecryptable row (e.g. MASTER_KEY changed)
+    return { ok: false, reason: 'invalid' }; // undecryptable row (e.g. MASTER_KEY changed)
   }
-  if (!verifySmtpPassword(password, stored)) return null;
+  if (!verifySmtpPassword(password, stored)) return { ok: false, reason: 'invalid' };
   const account = db
     .select()
     .from(schema.accounts)
     .where(eq(schema.accounts.id, credential.accountId))
     .get();
-  if (!account || account.status === 'disabled') return null;
+  if (!account) return { ok: false, reason: 'invalid' };
+  if (account.status !== 'active') {
+    return { ok: false, reason: 'inactive', account, message: inactiveMessage(account) };
+  }
   db.update(schema.smtpCredentials)
     .set({ lastUsedAt: Date.now() })
     .where(eq(schema.smtpCredentials.id, credential.id))
     .run();
-  return account;
+  return { ok: true, account };
+}
+
+/** What a refused client is told: short, and says which side has to act. */
+export function inactiveMessage(account: Pick<Account, 'status' | 'email'>): string {
+  return account.status === 'disabled'
+    ? `Mailbox ${account.email} is disabled on the gateway`
+    : `Mailbox ${account.email} lost its connection to the email provider and must be reconnected on the gateway`;
+}
+
+/** The account behind a working, active credential, or null. */
+export function verifyProxyCredential(username: string, password: string): Account | null {
+  const check = checkProxyCredential(username, password);
+  return check.ok ? check.account : null;
 }

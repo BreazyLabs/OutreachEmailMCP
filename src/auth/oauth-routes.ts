@@ -1,3 +1,4 @@
+import { succeedPredecessors } from '../accounts/succession.js';
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import { refreshAccountProfile } from '../accounts/profile.js';
 import { nanoid } from 'nanoid';
@@ -495,6 +496,14 @@ export function registerOauthRoutes(app: FastifyInstance) {
         await refreshAccountProfile(accountId);
       } catch (err) {
         logger.warn({ accountId, err: String(err) }, 'could not fetch the mailbox owner name');
+      }
+
+      // Same address reconnected on the other provider: take over the old
+      // account's logins so sequencers keep working unchanged.
+      try {
+        succeedPredecessors(accountId);
+      } catch (err) {
+        logger.warn({ accountId, err: String(err) }, 'could not hand over the old account for this address');
       }
 
       logger.info({ provider, email: profile.email, accountId }, 'account connected');

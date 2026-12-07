@@ -39,6 +39,12 @@ const envSchema = z.object({
   SMTP_ALLOW_INSECURE_AUTH: boolFromEnv,
   SMTP_TLS_CERT: z.string().optional(),
   SMTP_TLS_KEY: z.string().optional(),
+  // An SMTP submission is answered only once the provider has the message
+  // (a sequencer counts 250 as "sent"). Wait this long for the send to start;
+  // past it the job is cancelled and the client told to retry (451).
+  SMTP_ACK_TIMEOUT_MS: z.coerce.number().int().min(1000).default(60_000),
+  // ...and this long for a send already in flight to finish.
+  SMTP_ACK_HARD_TIMEOUT_MS: z.coerce.number().int().min(1000).default(120_000),
   // Hostname advertised to mail clients (CSV exports, UI) for SMTP/IMAP.
   // Defaults to BASE_URL's hostname — override when that domain sits behind a
   // proxying CDN (e.g. Cloudflare) that doesn't forward raw TCP ports.

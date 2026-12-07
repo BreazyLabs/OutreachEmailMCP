@@ -9,7 +9,7 @@ import { config } from '../config.js';
 import { logger } from '../logger.js';
 import { db, schema } from '../db/index.js';
 import { providerFor } from '../providers/index.js';
-import { verifyProxyCredential } from '../smtp/credentials.js';
+import { checkProxyCredential } from '../smtp/credentials.js';
 import { refreshAccountMailbox } from '../inbound/poller.js';
 import {
   backfillAccount,
@@ -313,17 +313,24 @@ export class ImapSession {
   }
 
   private finishLogin(tag: string, username: string, password: string): void {
-    const account = verifyProxyCredential(username, password);
-    if (!account) {
+    const check = checkProxyCredential(username, password);
+    if (!check.ok) {
+      const inactive = check.reason === 'inactive';
       logActivity({
         category: 'imap',
         action: 'auth',
         status: 'failed',
+        accountId: inactive ? check.account.id : undefined,
         detail: `username=${username.slice(0, 60)}`,
-        error: 'Invalid credentials',
+        error: inactive ? `Refused: ${check.message}` : 'Invalid credentials',
       });
-      return this.no(tag, '[AUTHENTICATIONFAILED] Invalid credentials');
+      // UNAVAILABLE, not AUTHENTICATIONFAILED: the password is right, the
+      // mailbox behind it is not reachable until it is reconnected.
+      return inactive
+        ? this.no(tag, `[UNAVAILABLE] ${check.message}`)
+        : this.no(tag, '[AUTHENTICATIONFAILED] Invalid credentials');
     }
+    const account = check.account;
     this.account = account;
     this.canWrite = providerFor(account.provider).supportsWrite(
       accountGrantedScopes(account.id),

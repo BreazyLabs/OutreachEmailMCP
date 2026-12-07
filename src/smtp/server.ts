@@ -1,8 +1,11 @@
 import { SMTPServer, type SMTPServerSession } from 'smtp-server';
-import { smtpAdvertisedHost, verifyProxyCredential } from './credentials.js';
+import { eq } from 'drizzle-orm';
+import { db, schema } from '../db/index.js';
+import { smtpAdvertisedHost, checkProxyCredential, inactiveMessage } from './credentials.js';
 import { providerFor } from '../providers/index.js';
 import { QuotaError } from '../tenancy/orgs.js';
-import { enqueueSend } from '../queue/sendQueue.js';
+import { enqueueSend, findRecentJobByMessageId } from '../queue/sendQueue.js';
+import { awaitDelivery, type DeliveryOutcome } from '../queue/ack.js';
 import { logActivity } from '../observability/activity.js';
 import { config } from '../config.js';
 import { logger } from '../logger.js';
@@ -46,19 +49,25 @@ function buildSmtpServer(implicitTls: boolean): SMTPServer {
     closeTimeout: 8_000,
 
     onAuth(auth, _session, callback) {
-      const account = auth.password
-        ? verifyProxyCredential(auth.username ?? '', auth.password)
-        : null;
-      if (!account) {
+      const check = auth.password
+        ? checkProxyCredential(auth.username ?? '', auth.password)
+        : ({ ok: false, reason: 'invalid' } as const);
+      if (!check.ok) {
+        const inactive = check.reason === 'inactive';
         logActivity({
           category: 'smtp',
           action: 'auth',
           status: 'failed',
+          accountId: inactive ? check.account.id : undefined,
           detail: `username=${(auth.username ?? '').slice(0, 60)}`,
-          error: 'Invalid credentials',
+          error: inactive ? `Refused: ${check.message}` : 'Invalid credentials',
         });
-        return callback(smtpError('Invalid username or password', 535));
+        // A mailbox that cannot send must not be let in: a sequencer treats
+        // every message it hands over as sent. 535 makes it flag the
+        // mailbox as broken instead.
+        return callback(smtpError(inactive ? check.message : 'Invalid username or password', 535));
       }
+      const account = check.account;
       logActivity({
         category: 'smtp',
         action: 'auth',
@@ -81,6 +90,11 @@ function buildSmtpServer(implicitTls: boolean): SMTPServer {
         return callback(
           smtpError(`MAIL FROM must be the connected account address (${user.email})`, 553),
         );
+      }
+      // The mailbox may have lost its grant since this session logged in.
+      const account = db.select().from(schema.accounts).where(eq(schema.accounts.id, user.accountId)).get();
+      if (!account || account.status !== 'active') {
+        return callback(smtpError(account ? inactiveMessage(account) : 'Mailbox no longer exists', 451));
       }
       callback();
     },
@@ -105,29 +119,50 @@ function buildSmtpServer(implicitTls: boolean): SMTPServer {
             ),
           );
         }
+        const to = session.envelope.rcptTo.map((r) => r.address);
+        const subject = extractHeader(raw, 'Subject');
+        const messageId = extractHeader(raw, 'Message-ID');
         try {
-          const job = enqueueSend({
-            accountId: user.accountId,
-            source: 'smtp',
-            raw,
-            envelope: {
-              from: session.envelope.mailFrom ? session.envelope.mailFrom.address : user.email,
-              to: session.envelope.rcptTo.map((r) => r.address),
-            },
-            subject: extractHeader(raw, 'Subject'),
-          });
-          logger.info(
-            { jobId: job.id, account: user.email, bytes: raw.length },
-            'smtp message queued',
-          );
+          // A client that retries after a timeout resubmits the same
+          // Message-ID: answer with the first attempt's outcome instead of
+          // sending twice. A failed or cancelled first attempt is sent anew.
+          const prior = messageId ? findRecentJobByMessageId(user.accountId, messageId, 24 * 3600_000) : null;
+          const reuse = prior && prior.source === 'smtp' && ['queued', 'sending', 'sent'].includes(prior.status) ? prior : null;
+          const job =
+            reuse ??
+            enqueueSend({
+              accountId: user.accountId,
+              source: 'smtp',
+              raw,
+              envelope: {
+                from: session.envelope.mailFrom ? session.envelope.mailFrom.address : user.email,
+                to,
+              },
+              subject,
+            });
+          logger.info({ jobId: job.id, account: user.email, bytes: raw.length, deduped: !!reuse }, 'smtp message queued');
           logActivity({
             category: 'smtp',
             action: 'submit',
             status: 'ok',
             accountId: user.accountId,
-            detail: `job=${job.id} to=${session.envelope.rcptTo.map((r) => r.address).join(',')} subject=${job.subject ?? ''}`.slice(0, 400),
+            detail: `job=${job.id}${reuse ? ' (resubmission)' : ''} to=${to.join(',')} subject=${subject ?? ''}`.slice(0, 400),
           });
-          callback(null, `Queued as ${job.id}`);
+          awaitDelivery(job.id, {
+            timeoutMs: config.SMTP_ACK_TIMEOUT_MS,
+            hardTimeoutMs: config.SMTP_ACK_HARD_TIMEOUT_MS,
+          })
+            .then((outcome) => {
+              logAck(user, outcome, to);
+              const reply = ackReply(outcome);
+              if (reply.ok) callback(null, reply.message);
+              else callback(smtpError(reply.message, reply.code));
+            })
+            .catch((err) => {
+              logger.error({ jobId: job.id, err: String(err) }, 'waiting for smtp delivery failed');
+              callback(smtpError('Delivery status unknown; not confirmed as sent, retry later', 451));
+            });
+          return;
         } catch (err) {
           logActivity({
             category: 'smtp',
@@ -155,4 +190,39 @@ function buildSmtpServer(implicitTls: boolean): SMTPServer {
     );
   });
   return server;
+}
+
+/**
+ * The SMTP reply for a delivery outcome. Only `sent` is positive. Our own
+ * failures (mailbox disconnected, not sent in time) are 4xx so the sequencer
+ * retries and does not mark the recipient as bounced; a provider's permanent
+ * refusal is 554.
+ */
+export function ackReply(outcome: DeliveryOutcome): { ok: true; message: string } | { ok: false; code: number; message: string } {
+  switch (outcome.kind) {
+    case 'sent':
+      return { ok: true, message: `Sent as ${outcome.jobId}` };
+    case 'failed':
+      return { ok: false, code: 554, message: `Not sent: ${oneLine(outcome.error)}` };
+    case 'not-sent':
+      return { ok: false, code: 451, message: `Not sent: ${oneLine(outcome.error)}` };
+    case 'unknown':
+      return { ok: false, code: 451, message: 'Delivery still in progress; not confirmed as sent. Resubmit the same message to get its result' };
+  }
+}
+
+function oneLine(text: string): string {
+  return text.replace(/\s+/g, ' ').slice(0, 300);
+}
+
+function logAck(user: SessionUser, outcome: DeliveryOutcome, to: string[]): void {
+  if (outcome.kind === 'sent') return; // the worker already logged delivery/sent
+  logActivity({
+    category: 'smtp',
+    action: 'not-acknowledged',
+    status: 'failed',
+    accountId: user.accountId,
+    detail: `job=${outcome.jobId} to=${to.join(',')}`.slice(0, 400),
+    error: outcome.kind === 'unknown' ? 'in flight past the hard timeout' : outcome.error,
+  });
 }
