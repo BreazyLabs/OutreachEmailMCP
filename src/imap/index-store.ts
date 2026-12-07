@@ -372,6 +372,12 @@ export function resetMailboxIndex(account: Account, reason: string, now = Date.n
     db.delete(schema.imapMessages).where(eq(schema.imapMessages.id, row.id)).run();
     dropped++;
   }
+  // UIDs restart from the surviving rows; clients must not map them onto
+  // what they cached from the old mailbox.
+  db.update(schema.accounts)
+    .set({ uidValidity: nextUidValidity(account, now) })
+    .where(eq(schema.accounts.id, account.id))
+    .run();
   db.insert(schema.syncState)
     .values({ accountId: account.id, cursor: null, imapBackfilled: 0, lastPolledAt: null, lastError: null })
     .onConflictDoUpdate({
@@ -456,6 +462,12 @@ export function recordMove(
     .run();
 }
 
-export function uidValidity(account: Account): number {
-  return Math.max(1, Math.floor(account.createdAt / 1000));
+export function uidValidity(account: Pick<Account, 'createdAt' | 'uidValidity'>): number {
+  return account.uidValidity ?? Math.max(1, Math.floor(account.createdAt / 1000));
+}
+
+/** A UIDVALIDITY strictly above the current one: the mailbox behind the
+ *  address changed, so every UID a client cached is meaningless. */
+export function nextUidValidity(account: Pick<Account, 'createdAt' | 'uidValidity'>, now = Date.now()): number {
+  return Math.max(uidValidity(account) + 1, Math.floor(now / 1000));
 }

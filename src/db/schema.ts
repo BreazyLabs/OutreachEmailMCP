@@ -79,10 +79,16 @@ export const accounts = sqliteTable(
     lastError: text('last_error'),
     /** JSON array of free-form labels (campaign, client, batch). */
     tagsJson: text('tags_json'),
+    /** IMAP UIDVALIDITY when set; bumped whenever the mailbox behind the
+     *  address changes (provider switch, re-created upstream), so IMAP clients
+     *  drop their cached UIDs. Falls back to created_at. */
+    uidValidity: integer('uid_validity'),
     createdAt: integer('created_at').notNull(),
     updatedAt: integer('updated_at').notNull(),
   },
-  (t) => [uniqueIndex('accounts_provider_email').on(t.provider, t.email)],
+  // One connection per address: reconnecting it on any provider updates this
+  // row in place (see accounts/provider-switch.ts). Emails are stored lowercase.
+  (t) => [uniqueIndex('accounts_email').on(t.email)],
 );
 
 // A mailbox shared with another workspace besides its owner (accounts.org_id).

@@ -86,6 +86,16 @@ export class ImapSession {
     }
   };
 
+  /** Re-reads the account (any replica may have switched it); true when the
+   *  session's view of the mailbox is no longer valid. */
+  private mailboxChanged(): boolean {
+    const cur = this.account!;
+    const fresh = db.select().from(schema.accounts).where(eq(schema.accounts.id, cur.id)).get();
+    if (!fresh || fresh.provider !== cur.provider || uidValidity(fresh) !== uidValidity(cur)) return true;
+    this.account = fresh;
+    return false;
+  }
+
   // Pre-auth literals stay tiny (DoS guard); after login allow APPEND-sized ones.
   private maxLiteral(): number {
     return this.state === 'notauth' ? MAX_LITERAL : config.SMTP_MAX_SIZE;
@@ -219,6 +229,14 @@ export class ImapSession {
     const command = atom(tokens.shift()).toUpperCase();
     const uidMode = command === 'UID';
     const effective = uidMode ? atom(tokens.shift()).toUpperCase() : command;
+
+    if (this.account && effective !== 'LOGOUT' && this.mailboxChanged()) {
+      // The address was reconnected on another provider (or its mailbox was
+      // re-created) since this login: everything this session holds points
+      // into the old mailbox. The client reconnects and resyncs.
+      this.write(`* BYE The mailbox behind this login changed; reconnect${CRLF}`);
+      return this.destroy();
+    }
 
     try {
       switch (effective) {

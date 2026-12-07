@@ -183,6 +183,13 @@
       "when": 1796652142316,
       "tag": "0025_account_shares",
       "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "6",
+      "when": 1796657239641,
+      "tag": "0026_one_account_per_email",
+      "breakpoints": true
     }
   ]
 }

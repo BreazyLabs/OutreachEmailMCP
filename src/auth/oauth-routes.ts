@@ -1,8 +1,8 @@
-import { succeedPredecessors } from '../accounts/succession.js';
+import { switchAccountProvider } from '../accounts/provider-switch.js';
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import { refreshAccountProfile } from '../accounts/profile.js';
 import { nanoid } from 'nanoid';
-import { and, desc, eq } from 'drizzle-orm';
+import { desc, eq } from 'drizzle-orm';
 import { db, schema } from '../db/index.js';
 import { config } from '../config.js';
 import {
@@ -397,13 +397,14 @@ export function registerOauthRoutes(app: FastifyInstance) {
       }
       const now = Date.now();
 
+      // One connection per address, whatever the provider: a reconnect on
+      // the other one switches the existing account in place.
       const existing = db
         .select()
         .from(schema.accounts)
-        .where(
-          and(eq(schema.accounts.provider, provider), eq(schema.accounts.email, profile.email)),
-        )
+        .where(eq(schema.accounts.email, profile.email))
         .get();
+      const switching = !!existing && existing.provider !== provider;
 
       if (existing && existing.orgId !== orgId) {
         return finish('other_workspace', { email: profile.email });
@@ -416,7 +417,8 @@ export function registerOauthRoutes(app: FastifyInstance) {
       }
       // Without a long-lived token the account would break within the hour.
       // An existing account may legitimately keep the one already on file.
-      if (!tokens.refreshToken && !(existing && hasRefreshToken(existing.id))) {
+      // A token from the other provider is no use to this one.
+      if (!tokens.refreshToken && !(existing && !switching && hasRefreshToken(existing.id))) {
         return finish('no_refresh_token', { email: profile.email });
       }
       if (!existing) {
@@ -435,6 +437,7 @@ export function registerOauthRoutes(app: FastifyInstance) {
       let accountId: string;
       if (existing) {
         accountId = existing.id;
+        if (switching) switchAccountProvider(existing, provider, now);
         db.update(schema.accounts)
           .set({
             displayName: profile.displayName,
@@ -485,21 +488,13 @@ export function registerOauthRoutes(app: FastifyInstance) {
         logger.warn({ accountId, err: String(err) }, 'could not fetch the mailbox owner name');
       }
 
-      // Same address reconnected on the other provider: take over the old
-      // account's logins so sequencers keep working unchanged.
-      try {
-        succeedPredecessors(accountId);
-      } catch (err) {
-        logger.warn({ accountId, err: String(err) }, 'could not hand over the old account for this address');
-      }
-
       logger.info({ provider, email: profile.email, accountId }, 'account connected');
       logActivity({
         category: 'oauth',
         action: 'connect',
         status: 'ok',
         accountId,
-        detail: `${provider} account ${existing ? 're-authorized' : 'connected'}`,
+        detail: `${provider} account ${switching ? `connected in place of the ${existing!.provider} one` : existing ? 're-authorized' : 'connected'}`,
       });
       return finish(existing ? 'reconnected' : 'connected', { email: profile.email, accountId });
     } catch (err) {

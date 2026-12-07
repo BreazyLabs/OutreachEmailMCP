@@ -4,7 +4,7 @@
  *
  * Instantly cannot change an account's IMAP/SMTP login after it is created
  * (PATCH takes no host/port/username/password), so the gateway keeps the
- * login stable instead (see accounts/succession.ts) and only steers state:
+ * login stable instead (see accounts/provider-switch.ts) and only steers state:
  * pause/resume, mark fixed, warmup on/off, daily limit and sending gap.
  */
 

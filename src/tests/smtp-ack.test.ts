@@ -151,29 +151,42 @@ describe('awaitDelivery only reports sent when the provider took the message', (
   });
 });
 
-describe('a mailbox reconnected on the other provider takes over the old logins', () => {
-  it('moves live credentials, merges tags, disables the old account; the old login now reaches the new mailbox', async () => {
-    const old = await seedAccount('succ-g', 'auth_error', 'google', 'joep@succ.test', ['releads']);
-    await seedAccount('succ-m', 'active', 'microsoft', 'joep@succ.test');
-    const { succeedPredecessors } = await import('../accounts/succession.js');
-    const { checkProxyCredential } = await import('../smtp/credentials.js');
+describe('one connection per address: a reconnect on the other provider switches the account in place', () => {
+  it('keeps id, logins and tags; drops the old mailbox state; bumps UIDVALIDITY', async () => {
+    const cred = await seedAccount('sw-1', 'auth_error', 'google', 'joep@switch.test', ['releads']);
     const { db, schema } = await import('../db/index.js');
     const { eq } = await import('drizzle-orm');
-    const out = succeedPredecessors('succ-m');
-    expect(out).toEqual([{ fromAccountId: 'succ-g', toAccountId: 'succ-m', email: 'joep@succ.test', movedCredentials: 1 }]);
-    const check = checkProxyCredential(old.username, old.password);
-    expect(check.ok && check.account.id).toBe('succ-m');
-    const accts = Object.fromEntries(db.select().from(schema.accounts).where(eq(schema.accounts.email, 'joep@succ.test')).all().map((a) => [a.id, a]));
-    expect(accts['succ-g']!.status).toBe('disabled');
-    expect(JSON.parse(accts['succ-m']!.tagsJson!)).toEqual(['releads']);
-    expect(succeedPredecessors('succ-m')).toEqual([]); // idempotent
+    const { saveTokens } = await import('../auth/tokens.js');
+    const { uidValidity } = await import('../imap/index-store.js');
+    saveTokens('sw-1', { accessToken: 'g-at', refreshToken: 'g-rt', expiresAt: now + 3600_000, scopes: 'x' });
+    db.insert(schema.syncState).values({ accountId: 'sw-1', cursor: 'gmail-history-1' }).run();
+    const env = JSON.stringify({ subject: 's' });
+    db.insert(schema.imapMessages).values([
+      { id: 'sw-m1', accountId: 'sw-1', uid: 1, providerMessageId: 'gmail-1', internalDate: now, size: 1, envelopeJson: env, createdAt: now },
+      { id: 'sw-m2', accountId: 'sw-1', uid: 2, providerMessageId: 'local-2', internalDate: now, size: 1, envelopeJson: env, localPath: '/tmp/x.eml', createdAt: now },
+    ]).run();
+    const before = db.select().from(schema.accounts).where(eq(schema.accounts.id, 'sw-1')).get()!;
+
+    const { switchAccountProvider } = await import('../accounts/provider-switch.js');
+    switchAccountProvider(before, 'microsoft', now + 1000);
+
+    const after = db.select().from(schema.accounts).where(eq(schema.accounts.id, 'sw-1')).get()!;
+    expect(after.provider).toBe('microsoft');
+    expect(JSON.parse(after.tagsJson!)).toEqual(['releads']);
+    expect(uidValidity(after)).toBeGreaterThan(uidValidity(before));
+    expect(db.select().from(schema.oauthTokens).where(eq(schema.oauthTokens.accountId, 'sw-1')).get()).toBeUndefined();
+    expect(db.select().from(schema.syncState).where(eq(schema.syncState.accountId, 'sw-1')).get()).toBeUndefined();
+    expect(db.select().from(schema.imapMessages).where(eq(schema.imapMessages.accountId, 'sw-1')).all().map((r) => r.id)).toEqual(['sw-m2']);
+    // the sequencer's existing login reaches the same account once it is active again
+    await setStatus('sw-1', 'active');
+    const { checkProxyCredential } = await import('../smtp/credentials.js');
+    const check = checkProxyCredential(cred.username, cred.password);
+    expect(check.ok && check.account.id).toBe('sw-1');
   });
 
-  it('leaves two working accounts for one address alone', async () => {
-    await seedAccount('pair-g', 'active', 'google', 'both@succ.test');
-    await seedAccount('pair-m', 'active', 'microsoft', 'both@succ.test');
-    const { succeedPredecessors } = await import('../accounts/succession.js');
-    expect(succeedPredecessors('pair-m')).toEqual([]);
+  it('a second account for the same address cannot exist', async () => {
+    await seedAccount('one-g', 'active', 'google', 'one@switch.test');
+    await expect(seedAccount('one-m', 'active', 'microsoft', 'one@switch.test')).rejects.toThrow(/UNIQUE/);
   });
 });
 
