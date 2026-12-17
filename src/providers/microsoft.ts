@@ -120,7 +120,7 @@ const META_FOLDERS: [string, MessageFolder][] = [
   ['archive', 'archive'],
 ];
 
-const POLL_FOLDERS = { INBOX: 'inbox', Sent: 'sentitems' } as const;
+const POLL_FOLDERS = { INBOX: 'inbox', Spam: 'junkemail', Sent: 'sentitems' } as const;
 
 // Well-known folder ids resolve to real ids per mailbox; cached so placement
 // checks and cleanup moves do not re-resolve them on every message.

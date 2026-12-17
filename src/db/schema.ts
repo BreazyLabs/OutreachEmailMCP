@@ -262,6 +262,9 @@ export const syncState = sqliteTable('sync_state', {
   // Separate cursor for the Sent folder: only polled for workspaces with a
   // `message.outbound` webhook (mail sent from the Gmail / Outlook UI).
   sentCursor: text('sent_cursor'),
+  // Separate cursor for Junk / Spam: mail a filter put there (form auto-replies
+  // on Outlook.com) still reaches message.received webhooks, as folder 'spam'.
+  spamCursor: text('spam_cursor'),
   lastPolledAt: integer('last_polled_at'),
   lastError: text('last_error'),
   imapBackfilled: integer('imap_backfilled').notNull().default(0),

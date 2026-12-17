@@ -48,8 +48,8 @@ export interface SendRawResult {
   threadId: string | null;
 }
 
-/** Folders the poller follows: the inbox always, Sent for `message.outbound`. */
-export type PollFolder = 'INBOX' | 'Sent';
+/** Folders the poller follows: the inbox always, Spam / Junk for `message.received`, Sent for `message.outbound`. */
+export type PollFolder = 'INBOX' | 'Spam' | 'Sent';
 
 /** Where a message sits inside the recipient's mailbox beyond the folder:
  *  Gmail's inbox categories, Outlook's Focused/Other split, importance. */

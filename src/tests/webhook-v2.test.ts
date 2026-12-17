@@ -13,6 +13,7 @@ vi.mock('../auth/tokens.js', () => ({ getAccessToken: async () => 'fake-token' }
 // A scripted mailbox: inbox and Sent each have a queue of new message ids.
 const upstream = {
   inbox: [] as string[],
+  spam: [] as string[],
   sent: [] as string[],
   raws: {} as Record<string, Buffer>,
   threads: {} as Record<string, string>,
@@ -26,7 +27,7 @@ vi.mock('../providers/index.js', () => ({
       return `${folder}-0`;
     },
     pollChanges: async (_a: string, cursor: string, folder = 'INBOX') => {
-      const queue = folder === 'Sent' ? upstream.sent : upstream.inbox;
+      const queue = folder === 'Sent' ? upstream.sent : folder === 'Spam' ? upstream.spam : upstream.inbox;
       const ids = queue.splice(0);
       return { newMessageIds: ids, nextCursor: `${cursor}+` };
     },
@@ -168,6 +169,39 @@ describe('message.received', () => {
     expect(Buffer.byteLength(m.text!, 'utf8')).toBeLessThanOrEqual(V2_TEXT_MAX_BYTES);
     expect(m.text!.endsWith('é')).toBe(true);
     expect(capUtf8('abc', 10)).toEqual({ value: 'abc', cut: false });
+  });
+});
+
+describe('message.received from Junk / Spam', () => {
+  it('anchors a spam cursor, then delivers what a filter put there as folder spam; warmup and our own sends are left alone', async () => {
+    await clearDeliveries();
+    const { refreshAccountMailbox } = await import('../inbound/poller.js');
+    const { db, schema } = await import('../db/index.js');
+    const { eq } = await import('drizzle-orm');
+    const identity = await import('../warmup/identity.js');
+    db.update(schema.syncState).set({ spamCursor: null }).where(eq(schema.syncState.accountId, 'wh1')).run();
+    upstream.initCalls.length = 0;
+    await refreshAccountMailbox(account, 0);
+    expect(upstream.initCalls).toContain('Spam');
+    expect(db.select().from(schema.syncState).where(eq(schema.syncState.accountId, 'wh1')).get()!.spamCursor).toBe('Spam-0');
+
+    // a form's auto-reply that Outlook filed as junk, and a warmup message that landed there too
+    upstream.raws['j-auto'] = INBOUND('auto-1@acme.nl', ['Auto-Submitted: auto-replied'], 'Bedankt voor uw bericht.');
+    const wm = '<wm-spam-1@breazy.test>';
+    upstream.raws['j-warm'] = Buffer.from(`From: peer@warm.test\r\nTo: sales@breazy.test\r\nSubject: hello\r\nMessage-ID: ${wm}\r\n${identity.WARMUP_HEADER}: ${identity.warmupHeaderValue('wm-spam-1@breazy.test')}\r\n\r\nhi`);
+    upstream.spam.push('j-auto', 'j-warm');
+    await refreshAccountMailbox(account, 0);
+
+    const got = (await deliveries(v2Id)).filter((d) => d.event === 'message.received').map((d) => JSON.parse(d.payloadJson).message);
+    expect(got.map((m: { id: string }) => m.id)).toEqual(['j-auto']);
+    expect(got[0]).toMatchObject({ folder: 'spam', direction: 'in', messageId: '<auto-1@acme.nl>' });
+    expect(db.select().from(schema.syncState).where(eq(schema.syncState.accountId, 'wh1')).get()!.spamCursor).toBe('Spam-0+');
+
+    // seen again by the delta feed (moved, flagged): not delivered twice
+    await clearDeliveries();
+    upstream.spam.push('j-auto');
+    await refreshAccountMailbox(account, 0);
+    expect((await deliveries(v2Id)).filter((d) => d.event === 'message.received')).toEqual([]);
   });
 });
 
